@@ -48,11 +48,19 @@ function diagnosticError(category,{httpStatus=null,code=null,requestId=null,idem
 export function getPrivateInferenceDiagnostic(error){return owned.get(error)??null;}
 
 /** One logical model call of one Bok request. Derivable again from the billing
- * journal (request id, call input digest, quoted model and output limit), so a
- * lost response can be found in PI's statement without guessing. */
-export function privateInferenceIdempotencyKey({requestId,inputDigest,modelId,maxTokens}){
- if(typeof requestId!=='string'||!/^0x[0-9a-f]{64}$/.test(requestId)||typeof inputDigest!=='string'||!/^[0-9a-f]{64}$/.test(inputDigest)||!usableModel(modelId)||!integer(maxTokens)||!maxTokens)throw Error('Invalid idempotency binding');
- return 'bok-'+hash({v:1,provider:PI_PROVIDER,requestId,inputDigest,modelId,maxTokens});
+ * journal (escrow network and address, request id, call input digest, quoted
+ * model and output limit), so a lost response can be found in PI's statement
+ * without guessing, and two deployments sharing a PI account never collide. */
+export function privateInferenceIdempotencyKey({network=null,escrow=null,requestId,inputDigest,modelId,maxTokens}){
+ if((network!==null&&(typeof network!=='string'||!/^[A-Za-z0-9._:-]{1,96}$/.test(network)))||(escrow!==null&&(typeof escrow!=='string'||!/^0x[0-9a-f]{64}$/.test(escrow)))||
+  typeof requestId!=='string'||!/^0x[0-9a-f]{64}$/.test(requestId)||typeof inputDigest!=='string'||!/^[0-9a-f]{64}$/.test(inputDigest)||!usableModel(modelId)||!integer(maxTokens)||!maxTokens)throw Error('Invalid idempotency binding');
+ return 'bok-'+hash({v:1,provider:PI_PROVIDER,network,escrow,requestId,inputDigest,modelId,maxTokens});
+}
+/** A PI response that arrived with a confirmed charge but could not be journaled
+ * (for example a receipt-ownership read failed): keep PI's request id. */
+export function privateInferenceReceivedDiagnostic(result){
+ const id=result?.billing?.kind===PI_PROVIDER?result.billing.providerId:undefined;
+ return typeof id==='string'&&requestIdPattern.test(id)?Object.freeze({provider:PI_PROVIDER,category:'received-unaccounted',httpStatus:200,code:null,requestId:id,idempotencyKey:null,billingStage:null}):null;
 }
 
 /** PI transport. The key stays in this closure: it is never returned, logged or put in an error. */
@@ -111,7 +119,9 @@ function boundRates(spec,privacy){
  try{
   const input=max(tiers.flatMap(t=>[t.input_usd_per_m,t.cached_input_usd_per_m??t.input_usd_per_m,t.cache_write_usd_per_m??t.input_usd_per_m].map(rate)));
   const output=max(tiers.map(t=>rate(t.output_usd_per_m)));
-  const plain=[rate(offer.input_usd_per_m),output,rate(offer.cached_input_usd_per_m??offer.input_usd_per_m),rate(offer.cache_write_usd_per_m??offer.input_usd_per_m)];
+  // Every published rate, ordinary and long-context, for the summary-is-cheaper comparison.
+  const kinds=t=>[t.input_usd_per_m,t.output_usd_per_m,t.cached_input_usd_per_m??t.input_usd_per_m,t.cache_write_usd_per_m??t.input_usd_per_m].map(rate);
+  const plain=[...kinds(offer),...kinds(offer.long_context??offer)];
   return {inputBound:spec.context_length,input,output,plain};
  }catch{return null;}
 }
@@ -164,6 +174,12 @@ function inputTokenBound(rates,input,modelId){
  if(!Number.isSafeInteger(bound)||bound>1000000000)throw Object.assign(Error('Unsupported model cost bound'),{code:'MODEL_UNAVAILABLE'});
  return bound;
 }
+const cheaper=(summary,main)=>!summary.plain.some((r,i)=>r>main.plain[i])&&summary.plain.some((r,i)=>r<main.plain[i]);
+// The operator's PI balance session: open, with its funded and charged totals.
+function sessionCredit(session){
+ if(session?.status!=='open'||!integer(session.funded)||!integer(session.charged)||!integer(session.available))throw Error('Operator Private Inference session is not open');
+ return BigInt(session.funded)-BigInt(session.charged);
+}
 function checkSummaryPolicy(input){
  if(!Object.hasOwn(input,'reasoningEffort'))return;
  if(input.reasoningEffort!=='none'||!Object.hasOwn(input,'cheaperThan')||!Array.isArray(input.tools)||input.tools.length)throw Error('Invalid summary reasoning policy');
@@ -173,12 +189,12 @@ function completionBody(input,modelId,maxTokens){
 }
 
 /** Same port as veniceMeteredProvider: canFitInput, quote, execute, invocation. */
-export function privateInferenceMeteredProvider({client,model,privacy='zdr',requestId}){
+export function privateInferenceMeteredProvider({client,model,privacy='zdr',requestId,network,escrow}){
  if(!usableModel(model))throw Error('Configure an explicit Private Inference model (not auto, no :online)');
  if(privacy!=='zdr')throw Error('Only ZDR is supported for Bok');
  const holds=new Map();let readiness=Promise.resolve();
  const specFor=(catalog,modelId)=>usableModel(modelId)?catalog?.data?.find(m=>m?.id===modelId)??null:null;
- function scoped({catalogue,requestId}){
+ function scoped({catalogue,requestId,network,escrow}){
   const quote=async(input,available)=>{
    const modelId=input.modelId??model;checkSummaryPolicy(input);
    if(!usableModel(modelId))throw Object.assign(Error('Unsupported model'),{code:'MODEL_UNAVAILABLE'});
@@ -200,13 +216,13 @@ export function privateInferenceMeteredProvider({client,model,privacy='zdr',requ
    if(Object.hasOwn(input,'cheaperThan')){
     const primary=input.cheaperThan??model,main=boundRates(specFor(catalog,primary),privacy);
     if(!main||primary===modelId)throw Error('Summary model must be cheaper');
-    if(rates.plain.some((r,i)=>r>main.plain[i])||!rates.plain.some((r,i)=>r<main.plain[i]))throw Error('Summary model must be cheaper');
+    if(!cheaper(rates,main))throw Error('Summary model must be cheaper');
    }
    return q;
   };
   const execute=async(input,quote)=>{
    if(quote?.provider!==PI_PROVIDER||!usableModel(quote.modelId))throw Error('Private Inference quote required');
-   const idempotencyKey=privateInferenceIdempotencyKey({requestId:requestId??'0x'+'0'.repeat(64),inputDigest:hash(input),modelId:quote.modelId,maxTokens:quote.maxTokens});
+   const idempotencyKey=privateInferenceIdempotencyKey({network:network??null,escrow:escrow??null,requestId:requestId??'0x'+'0'.repeat(64),inputDigest:hash(input),modelId:quote.modelId,maxTokens:quote.maxTokens});
    const reply=await measureBokStage('provider.completion',()=>client.complete(completionBody(input,quote.modelId,quote.maxTokens),{idempotencyKey,privacy}));
    const {status,headers,body}=reply;
    const headerId=typeof headers.requestId==='string'&&requestIdPattern.test(headers.requestId)?headers.requestId:null;
@@ -240,26 +256,35 @@ export function privateInferenceMeteredProvider({client,model,privacy='zdr',requ
  }
  let shared;
  const fresh=()=>shared??=(measureBokStage('provider.catalogue',()=>client.models()).finally(()=>{shared=undefined;}));
- const base=scoped({catalogue:fresh,requestId});
+ const base=scoped({catalogue:fresh,requestId,network,escrow});
  return {
   ...base,
-  /** Startup check, no paid call: the key is accepted and every configured model has a ZDR offer PI can price. */
-  async assertReady(models=[model]){
-   const catalog=await client.models();
-   for(const id of models)if(!boundRates(specFor(catalog,id),privacy))throw Error('Private Inference model has no priced ZDR offer');
-   try{await client.session();}catch(error){throw Error('Private Inference key rejected or no balance session ('+(getPrivateInferenceDiagnostic(error)?.httpStatus??'network')+')');}
+  /** Startup check, no paid call: both models have a ZDR offer PI can price, the
+   * summary model is cheaper at every published rate, and the key reads an open
+   * balance session with credit. A key's own spending limit is not readable here. */
+  async assertReady({summaryModel}={}){
+   const catalog=await client.models(),main=boundRates(specFor(catalog,model),privacy),summary=summaryModel===undefined?null:boundRates(specFor(catalog,summaryModel),privacy);
+   if(!main||(summaryModel!==undefined&&!summary))throw Error('Private Inference model has no priced ZDR offer');
+   if(summary&&!cheaper(summary,main))throw Error('PI_SUMMARY_MODEL must be cheaper than PI_MODEL at every published rate');
+   let session;
+   try{session=await client.session();}catch(error){throw Error('Private Inference key rejected or no balance session ('+(getPrivateInferenceDiagnostic(error)?.httpStatus??'network')+')');}
+   if(sessionCredit(session)<=0n||session.available<=0)throw Error('Operator Private Inference session has no credit');
   },
   /** One admitted Bok request: one catalogue snapshot and one operator-credit
    * allocation. Concurrent requests cannot both count the same PI balance. */
-  invocation({requestId:invocationId}={}){
+  invocation({requestId:invocationId,network:invocationNetwork,escrow:invocationEscrow}={}){
    let budget,remaining=0n,closed=false,inflight=false,uncertain=0n,admission,snapshot;
    const key=Symbol('private inference invocation');
-   const one=scoped({catalogue:()=>snapshot??=client.models().then(structuredClone),requestId:invocationId});
+   const one=scoped({catalogue:()=>snapshot??=client.models().then(structuredClone),requestId:invocationId,network:invocationNetwork,escrow:invocationEscrow});
    const admit=()=>{
     if(admission)return admission;
     admission=readiness.then(async()=>{
      const held=[...holds.values()].reduce((a,b)=>a+b,0n),session=await measureBokStage('provider.balance',()=>client.session());
-     if(!integer(session?.available)||BigInt(session.available)-held<budget)throw Error('Operator Private Inference credit needs funding');
+     // funded - charged, minus every Bok allocation in this process. PI's own `held`
+     // already includes our in-flight calls, so it is not subtracted a second time;
+     // PI still refuses at dispatch (402, before any hold) if others spent the balance.
+     let credit;try{credit=sessionCredit(session);}catch{throw Error('Operator Private Inference credit needs funding');}
+     if(credit-held<budget)throw Error('Operator Private Inference credit needs funding');
      if(closed)throw Error('Provider invocation closed');
      remaining=budget;holds.set(key,remaining);
     });
@@ -267,7 +292,9 @@ export function privateInferenceMeteredProvider({client,model,privacy='zdr',requ
    };
    // PI refused before holding anything (no request id, balance/key-limit/duplicate):
    // nothing can have been charged, so the allocation need not stay held here.
-   const tookNoHold=error=>{const d=getPrivateInferenceDiagnostic(error);return d?.category==='http-rejection'&&d.requestId===null&&[402,403,409].includes(d.httpStatus);};
+   // PI answers a request it held with x-pi-request-id, except 502 upstream_unreachable,
+   // which it leaves pending; so only a 4xx without an id, or maintenance, proves no hold.
+   const tookNoHold=error=>{const d=getPrivateInferenceDiagnostic(error);return d?.category==='http-rejection'&&d.requestId===null&&(d.httpStatus>=400&&d.httpStatus<500||d.httpStatus===503&&d.code==='maintenance');};
    return {
     providerKind:PI_PROVIDER,
     canFitInput(input){if(closed)throw Error('Provider invocation closed');return one.canFitInput(input);},

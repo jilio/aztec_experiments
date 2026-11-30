@@ -42,7 +42,7 @@ function stubPi({responses=[],available=50000000,statement=[]}={}){
   if(u.origin!=='https://privateinference.gg')throw Error('Unexpected host '+u.origin);
   if(u.pathname==='/v1/models')return json(stub.catalogOverride??catalog());
   if(headers.authorization!=='Bearer '+KEY)return json({error:{code:'unauthorized'}},401);
-  if(u.pathname==='/v1/session')return json({session_id:'ses_synthetic',status:'open',funded:available,held:0,charged:0,available,expires_at:0});
+  if(u.pathname==='/v1/session')return json(stub.session??{session_id:'ses_synthetic',status:'open',funded:available,held:0,charged:0,available,expires_at:0});
   if(u.pathname==='/v1/requests')return json({session:{},data:statement});
   if(u.pathname.startsWith('/v1/requests/')){const row=statement.find(r=>r.id===u.pathname.slice(13));return row?json(row):json({error:{code:'not_found'}},404);}
   if(u.pathname==='/v1/chat/completions'){
@@ -369,4 +369,53 @@ test('PI startup check: key, ZDR offer for both models',async()=>{
  await assert.rejects(selectBokProvider({...env,PI_SUMMARY_MODEL:'synthetic/missing'},{fetchImpl:stubPi().fetchImpl}).create().assertReady(),/ZDR/);
  await assert.rejects(selectBokProvider({...env,PI_API_KEY:'pi_revoked_but_well_formed_key'},{fetchImpl:stubPi().fetchImpl}).create().assertReady(),/rejected/);
  assert.equal(stubPi().posts().length,0);
+});
+
+// Second review round (Codex, verified against PI's source).
+test('local holds: released after any refusal PI gives before holding; kept after a 5xx without an id',async()=>{
+ const held=async response=>{
+  const pi=stubPi({available:Number(bound(1500)),responses:[response]}),p=provider(pi);
+  const a=p.invocation({requestId:f(2)}),q=await a.quote(input(),bound(1500));await a.beforeDispatch(q,bound(1500));
+  await assert.rejects(a.execute(input(),q));a.close();
+  const b=p.invocation({requestId:f(3)}),qb=await b.quote(input(),bound(1500));
+  return b.beforeDispatch(qb,bound(1500)).then(()=>false,()=>true);
+ };
+ for(const r of [{status:401,body:{error:{code:'key_expired'}},noId:true},{status:404,body:{error:{code:'model_not_available'}},noId:true},{status:503,body:{error:{code:'maintenance'}},noId:true}])
+  assert.equal(await held(r),false,JSON.stringify(r));
+ // PI marks the request pending and answers 502 upstream_unreachable without an id: it may still be charged.
+ assert.equal(await held({status:502,body:{error:{code:'upstream_unreachable'}},noId:true}),true);
+});
+test('operator credit: PI-side holds of our own calls are not counted twice',async()=>{
+ // 2 budgets fit the funded balance; one call of the first is in flight at PI (held there too).
+ const pi=stubPi({available:0}),p=provider(pi);const budget=bound(1500);
+ pi.session={session_id:'s',status:'open',funded:Number(budget)*2,held:5000,charged:0,available:Number(budget)*2-5000,expires_at:0};
+ const a=p.invocation({requestId:f(2)}),b=p.invocation({requestId:f(3)});
+ await a.beforeDispatch(await a.quote(input(),budget),budget);await b.beforeDispatch(await b.quote(input(),budget),budget);
+ // A closing session refuses.
+ const closing=stubPi();closing.session={session_id:'s',status:'closing',funded:Number(budget)*4,held:0,charged:0,available:Number(budget)*4,expires_at:0};
+ const c=provider(closing).invocation({requestId:f(4)});await assert.rejects(c.beforeDispatch(await c.quote(input(),budget),budget),/credit|fund/i);
+});
+test('startup refuses a closing or empty PI session and a summary model that is not cheaper at every rate',async()=>{
+ const env={BOK_PROVIDER:'private-inference',PI_API_KEY:KEY,PI_MODEL:MODEL,PI_SUMMARY_MODEL:SUMMARY};
+ const closing=stubPi();closing.session={session_id:'s',status:'closing',funded:10,held:0,charged:0,available:10,expires_at:0};
+ await assert.rejects(selectBokProvider(env,{fetchImpl:closing.fetchImpl}).create().assertReady(),/session/);
+ const empty=stubPi({available:0});await assert.rejects(selectBokProvider(env,{fetchImpl:empty.fetchImpl}).create().assertReady(),/session/);
+ // Cheaper at ordinary rates, dearer at long context: not cheaper.
+ const pi=stubPi();const c=catalog();c.data.push({id:'synthetic/sneaky',object:'model',context_length:100000,pricing:{standard:null,zdr:zdr(0.1,0.4,{long_context:{min_prompt_tokens:1000,input_usd_per_m:10,output_usd_per_m:40,cached_input_usd_per_m:1,cache_write_usd_per_m:12.5}}),private:null}});pi.catalogOverride=c;
+ await assert.rejects(selectBokProvider({...env,PI_SUMMARY_MODEL:'synthetic/sneaky'},{fetchImpl:pi.fetchImpl}).create().assertReady(),/cheaper/);
+ await assert.rejects(provider(pi).quote(input({modelId:'synthetic/sneaky',cheaperThan:null,reasoningEffort:'none',maxTokens:1200}),2000000n),/cheaper/);
+});
+test('the idempotency key is scoped to the escrow and network, not only the request id',async()=>{
+ const keyFor=async scope=>{const pi=stubPi({responses:[{charge:1}]}),p=provider(pi).invocation({requestId:f(2),...scope});
+  const q=await p.quote(input(),bound(1500));await p.beforeDispatch(q,bound(1500));await p.execute(input(),q);p.close();return pi.posts()[0].headers['idempotency-key'];};
+ const a=await keyFor({network:'eip155-1:aztec-1:public',escrow:f(5)}),b=await keyFor({network:'eip155-1:aztec-1:public',escrow:f(6)});
+ assert.notEqual(a,b);
+ assert.equal(a,privateInferenceIdempotencyKey({network:'eip155-1:aztec-1:public',escrow:f(5),requestId:f(2),inputDigest:sha(input()),modelId:MODEL,maxTokens:1500}));
+});
+test('a confirmed PI response that fails journal ownership keeps its PI request id for reconciliation',async()=>{
+ const x=hostedFixture({responses:[{charge:90}]});
+ x.args.claimReceipt=async()=>{throw Error('disk read failed');};
+ await assert.rejects(x.run());
+ const c=x.store.read().privateBok.calls[0];assert.equal(c.phase,'fenced');assert.equal(c.providerDiagnostic.requestId,'req_synthetic00001');
+ assert.equal(x.pi.posts().length,1);
 });

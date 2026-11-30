@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {ceilDiv} from './metering.mjs';
 import {validateProviderBilling} from './provider-billing.mjs';
 import {getVeniceDiagnostic,veniceFinishReason} from './venice-diagnostics.mjs';
-import {getPrivateInferenceDiagnostic,PI_PROVIDER} from './private-inference.mjs';
+import {getPrivateInferenceDiagnostic,privateInferenceReceivedDiagnostic,PI_PROVIDER} from './private-inference.mjs';
 const providerDiagnostic=error=>getVeniceDiagnostic(error)??getPrivateInferenceDiagnostic(error);
 
 const FIELD=21888242871839275222246405745257275088548364400416034343698204186575808495617n;
@@ -514,15 +514,16 @@ function invocationMetering({provider,escrow,store,binding,cap,savedCaps,claimRe
    // the durable write immediately before execute crosses that boundary.
    sameProvider(provider,c.quote);await reserved();await provider.beforeDispatch?.(quoteFor(c),amount(c.available));
    await setCall(id,{phase:'possibly-sent'});
+   let result;
    try{
-    const result=await provider.execute(frozen,quoteFor(c)),b=billingFor(id,result?.billing);
+    result=await provider.execute(frozen,quoteFor(c));const b=billingFor(id,result?.billing);
     if(result.charge!==BigInt(b.charge)||result.receipt!==b.receipt)throw Error('Provider result mismatch');
     let finishReason=veniceFinishReason(result.finishReason),response;try{response=retainedBokResponse(result.message);}catch{response={role:'assistant',content:null};finishReason='invalid';}
     const responseDigest=hash({inputDigest,billingReceipt:b.receipt,message:response,finishReason:finishReason??null});
     await claimReceipt({identity:binding,callId:id,billing:b},()=>setCall(id,{phase:'received',billing:b,response,responseDigest,...(finishReason?{finishReason}:{})}));
    }catch(error){
     if(journal().calls[id].phase==='received')throw Error('Response retained; resume accounting');
-    const diagnostic=providerDiagnostic(error);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
+    const diagnostic=providerDiagnostic(error)??privateInferenceReceivedDiagnostic(result);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
     throw Error('Provider outcome unknown; original receipt required');
    }
    return deliver(id,false);
