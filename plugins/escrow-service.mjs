@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {privateBokMetering,retainedBokResponse} from './private-bok-metering.mjs';
 import {hostedBillingContinuation} from './operations.mjs';
 import {packText} from './protocol.mjs';
-import {validateVeniceBilling} from './venice-metered.mjs';
+import {validateProviderBilling} from './provider-billing.mjs';
 
 /** Trusted local operator capability; not an HTTP action. The service must be
  * stopped and its original exclusive lease held throughout this one-shot call. */
@@ -20,8 +20,10 @@ export async function reconcileHostedBilling({receipt,escrow,store,lease,limits,
  const call=journal.calls?.[receipt.callId];assert(call&&call.inputDigest===receipt.inputDigest,'Original provider input changed');
  assert(['possibly-sent','fenced','received','settled'].includes(call.phase),'No unknown provider call');
  const q=call.quote;assert(q,'Original quote missing');
- const billing=validateVeniceBilling(receipt.billing,{...q,inputPrice:BigInt(q.inputPrice),outputPrice:BigInt(q.outputPrice),cachePrice:q.cachePrice===null?null:BigInt(q.cachePrice),maximum:BigInt(q.maximum)});
+ const billing=validateProviderBilling(receipt.billing,{...q,inputPrice:BigInt(q.inputPrice),outputPrice:BigInt(q.outputPrice),cachePrice:q.cachePrice===null?null:BigInt(q.cachePrice),maximum:BigInt(q.maximum)});
  if(call.billing)assert.deepEqual(call.billing,billing,'Original provider billing changed');
+ // PI named the request it billed for this call: a receipt for any other PI request is refused.
+ if(q.provider!==undefined&&call.providerDiagnostic?.requestId)assert.equal(billing.providerId,call.providerDiagnostic.requestId,'Receipt is for another provider request id');
  assert(!Object.values(journal.calls).some(other=>other.id!==receipt.callId&&other.billing?.providerId===billing.providerId),'Provider response already accounted');
  const continuation=receipt.continuation===undefined?undefined:hostedBillingContinuation(receipt.continuation);
  if(continuation){
@@ -256,7 +258,7 @@ export async function runPrivateBokRequest({request,board,escrow,store,provider,
   const history=admittedHistory??await conversation.load(input);assert.equal(typeof history?.assertCurrent,'function');
   historyGuard=history.assertCurrent;return history;
  }}):undefined;
- const guardedProvider={quote:(...args)=>provider.quote(...args),beforeDispatch:async(...args)=>{
+ const guardedProvider={...(provider.providerKind===undefined?{}:{providerKind:provider.providerKind}),quote:(...args)=>provider.quote(...args),beforeDispatch:async(...args)=>{
   const final=await board.readRequest(request.postId);
   assert(final?.usable&&!final.replied&&final.requestId===request.requestId&&final.target===request.target&&final.pluginId===request.pluginId,'Invocation changed before provider execution');
   if(conversation){assert(historyGuard,'Conversation must be captured before billing');await historyGuard();}

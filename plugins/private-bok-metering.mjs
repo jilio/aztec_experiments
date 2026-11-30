@@ -1,7 +1,9 @@
 import {createHash} from 'node:crypto';
 import {ceilDiv} from './metering.mjs';
-import {validateVeniceBilling} from './venice-metered.mjs';
+import {validateProviderBilling} from './provider-billing.mjs';
 import {getVeniceDiagnostic,veniceFinishReason} from './venice-diagnostics.mjs';
+import {getPrivateInferenceDiagnostic,PI_PROVIDER} from './private-inference.mjs';
+const providerDiagnostic=error=>getVeniceDiagnostic(error)??getPrivateInferenceDiagnostic(error);
 
 const FIELD=21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -27,11 +29,16 @@ export function retainedBokResponse(value){
  const serialized=JSON.stringify(response);if(Buffer.byteLength(serialized)>1048576)throw Error('Retained provider response too large');return JSON.parse(serialized);
 }
 const quoteJSON=q=>({...q,inputPrice:String(q.inputPrice),outputPrice:String(q.outputPrice),cachePrice:q.cachePrice===null?null:String(q.cachePrice),maximum:String(q.maximum)});
+// A saved quote belongs to the provider that made it. After a restart with another
+// provider it is refused here, before the call is marked possibly sent.
+const sameProvider=(port,quote)=>{if((quote?.provider??'venice')!==(port?.providerKind??'venice'))throw Error('Saved quote belongs to another provider');};
 function quoteRecord(value,available,requested,limits){
- const {modelId,inputBound,maxTokens,inputPrice,outputPrice,cachePrice,maximum}=value??{};
+ const {provider,modelId,inputBound,maxTokens,inputPrice,outputPrice,cachePrice,maximum}=value??{};
+ // Quotes without a provider are Venice's, as is every journal written before Private Inference.
+ if(provider!==undefined&&provider!==PI_PROVIDER)throw Error('Invalid provider quote');
  if(typeof modelId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(modelId)||
   !uint(inputBound,1000000000)||!inputBound||!uint(maxTokens,requested)||!maxTokens)throw Error('Invalid provider quote');
- const q={modelId,inputBound,maxTokens,inputPrice:amount(inputPrice),outputPrice:amount(outputPrice),cachePrice:cachePrice===null?null:amount(cachePrice),maximum:amount(maximum)};
+ const q={...(provider===undefined?{}:{provider}),modelId,inputBound,maxTokens,inputPrice:amount(inputPrice),outputPrice:amount(outputPrice),cachePrice:cachePrice===null?null:amount(cachePrice),maximum:amount(maximum)};
  const bound=q.cachePrice!==null&&q.cachePrice>q.inputPrice?q.cachePrice:q.inputPrice;
  if(q.maximum===0n||q.maximum>available||q.maximum>limits.maxReservation||
   q.maximum!==ceilDiv(BigInt(inputBound)*bound+BigInt(maxTokens)*q.outputPrice,1000000000n))throw Error('Invalid provider quote maximum');
@@ -128,7 +135,7 @@ export function privateBokMetering({provider,escrow,store,identity,limits={},acc
  const reservedMatches=(r,c)=>r.sequence===c.id&&r.reserved===amount(c.quote.maximum)&&r.budget===amount(c.before.budget)&&
   r.charged===amount(c.before.charged)&&r.available+r.refunded===amount(c.before.available)+amount(c.before.refunded)-r.reserved;
  const billingFor=(id,value)=>{
-  const b=validateVeniceBilling(value,qFor(callRecord(id)));
+  const b=validateProviderBilling(value,qFor(callRecord(id)));
   if(Object.values(journal().calls).some(c=>c.id!==id&&c.billing?.providerId===b.providerId))throw Error('Provider response already accounted');
   return b;
  };
@@ -230,7 +237,7 @@ export function privateBokMetering({provider,escrow,store,identity,limits={},acc
    }
    const current=await read();if(current.state!==2||!reservedMatches(current,c))throw Error('Reservation changed');
    await escrow.assertUsable(binding.requestId,id,amount(c.quote.maximum));
-   await provider.beforeDispatch?.();
+   sameProvider(provider,c.quote);await provider.beforeDispatch?.();
    await setCall(id,{phase:'possibly-sent'});
    // A disk sync or suspended process may cross the start margin. The paid call
    // must follow a fresh canonical check, with no journal I/O between them.
@@ -249,7 +256,7 @@ export function privateBokMetering({provider,escrow,store,identity,limits={},acc
     if(claimReceipt)await claimReceipt({identity:binding,callId:id,billing:b},persist);else await persist();
    }catch(error){
     if(callRecord(id).phase==='received')throw Error('Response retained; resume accounting');
-    const diagnostic=getVeniceDiagnostic(error);
+    const diagnostic=providerDiagnostic(error);
     // Only the provider adapter's closed projection is durable. It is diagnostic
     // evidence, never billing or permission to retry the original paid call.
     try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}
@@ -369,7 +376,7 @@ function invocationMetering({provider,escrow,store,binding,cap,savedCaps,claimRe
  const allowance=()=>{const maximum=amount(journal().reservation.maximum);return maximum<cap.maxReservation?maximum:cap.maxReservation;};
  const quoteFor=c=>quoteRecord(c.quote,amount(c.available),c.requestedTokens,cap);
  const billingFor=(id,value)=>{
-  const j=journal(),c=j.calls[id];if(!c)throw Error('Missing original call');const b=validateVeniceBilling(value,quoteFor(c));
+  const j=journal(),c=j.calls[id];if(!c)throw Error('Missing original call');const b=validateProviderBilling(value,quoteFor(c));
   if(Object.values(j.calls).some(x=>x.id!==id&&(x.billing?.providerId===b.providerId||x.billing?.receipt===b.receipt)))throw Error('Provider response already accounted');return b;
  };
  const measured=c=>billingFor(c.id,c.billing);
@@ -505,7 +512,7 @@ function invocationMetering({provider,escrow,store,binding,cap,savedCaps,claimRe
    if(total()+amount(c.quote.maximum)>allowance())throw Error('Invocation allowance exceeded');
    // Preflight failures are known not to have dispatched a paid request. Only
    // the durable write immediately before execute crosses that boundary.
-   await reserved();await provider.beforeDispatch?.(quoteFor(c),amount(c.available));
+   sameProvider(provider,c.quote);await reserved();await provider.beforeDispatch?.(quoteFor(c),amount(c.available));
    await setCall(id,{phase:'possibly-sent'});
    try{
     const result=await provider.execute(frozen,quoteFor(c)),b=billingFor(id,result?.billing);
@@ -515,7 +522,7 @@ function invocationMetering({provider,escrow,store,binding,cap,savedCaps,claimRe
     await claimReceipt({identity:binding,callId:id,billing:b},()=>setCall(id,{phase:'received',billing:b,response,responseDigest,...(finishReason?{finishReason}:{})}));
    }catch(error){
     if(journal().calls[id].phase==='received')throw Error('Response retained; resume accounting');
-    const diagnostic=getVeniceDiagnostic(error);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
+    const diagnostic=providerDiagnostic(error);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
     throw Error('Provider outcome unknown; original receipt required');
    }
    return deliver(id,false);

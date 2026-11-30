@@ -1,0 +1,158 @@
+# Private Inference as Bok's model provider (opt-in)
+
+Bok can send its model calls to [Private Inference](https://docs.privateinference.gg/api/chat-completions) (PI)
+instead of Venice. Venice stays the default. Nothing changes for Rolling Chat users: they fund and withdraw as
+before, and the on-chain escrow, reservation and settlement rules are the same. With PI selected, the operator
+pays PI from its own prepaid PI balance, and each request is settled on chain for the charge PI confirmed.
+
+This covers the Rolling hosted service (`runRollingHostedService`). The legacy hosted flow (`runHostedService`)
+refuses to start with `BOK_PROVIDER` set to anything other than `venice`, so it never falls back to Venice silently.
+
+## Configuration
+
+Server environment only: never in the browser, the repository, fixtures, logs or generated artifacts.
+
+```sh
+BOK_PROVIDER=private-inference
+PI_API_KEY=pi_<operator key>           # from https://privateinference.gg/keys; give the key a spending limit
+PI_MODEL=<model id from GET https://privateinference.gg/v1/models>
+PI_SUMMARY_MODEL=<cheaper model id>    # every published rate no higher than PI_MODEL's, at least one lower
+# PI_PRIVACY=zdr                       # the only accepted value; it is the default
+```
+
+Without `BOK_PROVIDER` (or with `BOK_PROVIDER=venice`) the existing Venice configuration is used unchanged.
+With `BOK_PROVIDER=private-inference`, a missing or malformed key, `auto`, a model with a `:` suffix (`:online`
+turns on web search), a missing summary model or any privacy level other than `zdr` stops the service at startup.
+No Venice key is needed or read. At startup the service also reads PI's catalog and the operator's balance
+session (no paid call): it stops if the key is refused or either model has no priced ZDR offer.
+
+A call quoted by one provider is never sent through the other: after a restart with a different `BOK_PROVIDER`,
+a saved quote is refused before the call is marked sent.
+
+The model must support function tools. PI's catalog does not say which models do, so check it in the smoke run
+below before switching real traffic.
+
+## What a call sends
+
+`POST https://privateinference.gg/v1/chat/completions`, non-streaming:
+
+- `Authorization: Bearer <PI_API_KEY>`, `X-PI-Privacy: zdr`, and an `Idempotency-Key` of the form `bok-<sha256>`
+  derived from the Bok request id, the call's input digest, the quoted model and the output limit. It is the same
+  for the same logical call and can be derived again from the billing journal. PI refuses a reused key
+  (`409 duplicate_request`) instead of charging twice.
+- Body: `model`, `messages` (the whole history, including assistant tool calls and tool results), `tools` when
+  there are any, `max_tokens`, `stream: false`. No `plugins`, so no web search.
+
+ZDR is PI's ordinary API privacy level: the supplier keeps no data, but PI's gateway and the supplier read the
+prompt. It is not PI's attested private execution, which is a separate protocol and outside this integration.
+
+## Cost bound before the call
+
+The quote uses PI's public catalog (`GET /v1/models`, one snapshot per Bok request) for the configured model at
+ZDR:
+
+- every input token at the dearest input-side rate PI publishes for the model: input, cached input, cache write,
+  and the same three long-context rates;
+- every output token at the dearest output rate (normal or long-context);
+- input bounded by the larger of the model's published context length and what Bok actually sends (one token per
+  byte of the request JSON plus room for the chat template). The catalog publishes the standard offer's context
+  length; a ZDR route may accept a longer prompt;
+- a margin of input tokens worth at least one micro-dollar, because PI rounds input and output up separately;
+- output bounded by `min(requested, budget, 32768)`.
+
+The quote is refused before any paid request when the model is not in the catalog, has no ZDR offer, has a price
+that cannot be parsed exactly, or when the budget does not cover the bound with at least PI's 16-token minimum
+output. The existing reservation, call-count, token and input-size limits apply unchanged. Before the call the
+operator's PI balance (`GET /v1/session`, `available`) must cover the whole invocation budget, net of other
+invocations in flight, as it must for Venice.
+
+## Billing
+
+A response is accepted only when all of these hold: the `x-pi-request-id` header equals `pi.request_id` in the
+body, `x-pi-model` is the quoted model, `x-pi-privacy` is `zdr`, `pi.pending` is `false`, `pi.charged_micros` is
+a whole number no larger than the quoted maximum, and the reported tokens are within the quoted bounds.
+
+The journal records PI's own charge (`charged_micros`, in micro-dollars, the same unit as Bok's micro-USDC
+accounting), the PI request id, model, token counts and tariff version, under the quote's `provider:
+'private-inference'`. A PI quote accepts only a PI billing record, and a quote without a provider (every existing
+Venice journal) keeps its exact Venice token-price validation. One PI request id can be accounted only once.
+
+## When the outcome is not a confirmed charge
+
+The call is fenced exactly as an unknown Venice call is: no second paid call, no other provider, no change to the
+settlement rules. The journal keeps a closed diagnostic: category, HTTP status, PI error code from a fixed list,
+the PI request id when PI sent one, and the idempotency key. No response text is kept.
+
+| Outcome | Request id known | Next step |
+| --- | --- | --- |
+| `pi.pending: true` (supplier has not reported usage) | yes | Wait for PI to settle, then reconcile from the statement |
+| Charge above the quoted maximum, tokens past the bound, model or privacy differs | yes | Investigate; PI's charge does not fit the reservation |
+| Header and body ids differ | no | Investigate; look the request up by idempotency key |
+| `409 duplicate_request` | no | A request with this key already exists at PI: look it up by idempotency key |
+| `402` (balance), `403 key_limit_reached` | no | PI refused before holding anything, so its statement has no row for this call. Not reconciled automatically: an absent row is not proof, so the operator decides, as for a rejected Venice call |
+| `429` / `5xx` from the supplier (`upstream_error`) | yes | Usually released at zero by PI; reconcile from the statement |
+| Lost response or timeout | no | Look the request up by idempotency key; if no row is found, do not guess |
+
+Reconciliation input comes from PI's own statement, never from an estimate or the quoted maximum:
+
+```js
+import {privateInferenceClient,privateInferenceIdempotencyKey,privateInferenceBillingFromStatement} from './private-inference.mjs';
+const client=privateInferenceClient({apiKey:process.env.PI_API_KEY});
+const key=privateInferenceIdempotencyKey({requestId:binding.requestId,inputDigest:call.inputDigest,modelId:call.quote.modelId,maxTokens:call.quote.maxTokens});
+const row=call.providerDiagnostic?.requestId?await client.request(call.providerDiagnostic.requestId):await client.findRequestByIdempotencyKey(key);
+const billing=privateInferenceBillingFromStatement({row,quote,idempotencyKey:key});
+```
+
+`privateInferenceBillingFromStatement` accepts only a final row of the exact original request: `charged` with a
+charge within the quote, or `released` or `written_off` at zero. `held` and `pending` rows are refused. `findRequestByIdempotencyKey`
+searches the current PI balance period (latest 500 requests) and needs exactly one match; an older request, or one
+from an earlier balance period, has to be found by its request id. When the journal holds the PI request id for the
+call, hosted reconciliation refuses a receipt for any other PI request. The billing record then
+goes into the existing `reconcile-billing` receipt (`schemaVersion`, `binding`, `callId`, `inputDigest`,
+`evidenceSha256`, `billing`).
+
+## Tests
+
+`plugins/test/private-inference.test.mjs` runs against an in-process PI stub with synthetic data; it makes no
+network request and needs no key.
+
+```sh
+NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs
+NODE_BACKEND=js npm run test:plugins
+```
+
+## Smoke run (not yet done; needs separate approval)
+
+1. Create a dedicated PI key with a small spending limit (for example $2) on a dedicated account with a small balance.
+2. Read `GET /v1/models`; pick a ZDR model and check that it answers with `tool_calls` to one direct request with one
+   function tool and `max_tokens` 64.
+3. Run the Rolling hosted service against a disposable development network (`development: true`, local chain 31337)
+   with `BOK_PROVIDER=private-inference`, and post one `@bok` request whose answer needs one tool call.
+4. Check: two PI requests in `GET /v1/requests`, each `zdr`, `charged`, with the journal's ids and idempotency keys;
+   the on-chain charge equals the sum of `charged_micros`; no Venice request in the logs.
+5. Stop and remove the key.
+
+## Charges above the reservation: open decision
+
+PI does not cap its final charge at the amount it held. If a supplier returns more output tokens than `max_tokens`,
+PI charges the actual tokens from the operator's free PI balance (`settle` in PI's `src/api/chat.ts`). PI's prices
+can also change between two model calls of one Bok request, while the quote uses one catalog snapshot per request.
+In both cases the charge can exceed the quoted maximum. Bok then refuses it: the call is fenced, nothing more is
+charged to the user than the reservation allows, and reconciliation cannot clear it, because the on-chain settlement
+cannot exceed the reservation.
+
+The operator's PI account pays PI the full charge either way. Who absorbs the difference, and whether such a call
+should be settled at the reserved maximum with the operator covering the rest, has to be decided before real
+traffic. This patch does neither automatically.
+
+## Not covered
+
+- Users' AI credit, top-up and withdrawal in Rolling Chat are unchanged; this does not address partial or full
+  withdrawal of a user balance.
+- Streaming, web search, image input and PI's attested private execution are not used.
+- Whether a given PI model calls tools reliably is checked only by the smoke run.
+- The idempotency key covers the Bok request id, the call's input, model and output limit, not the call number or
+  the deployment. Two calls with identical input in one request, or two deployments sharing one PI account with the
+  same request id, would get `409 duplicate_request` for the second: refused, not charged twice.
+- Summary calls carry Bok's `reasoningEffort: 'none'` policy, but it is not forwarded: PI has no portable switch.
+  Their cost bound does not depend on it.

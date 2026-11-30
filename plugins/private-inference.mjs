@@ -1,0 +1,301 @@
+import {createHash} from 'node:crypto';
+import {sha256,toUtf8Bytes} from 'ethers';
+import {measureBokStage} from './bok-timing.mjs';
+import {price,ceilDiv} from './metering.mjs';
+import {veniceFinishReason} from './venice-diagnostics.mjs';
+
+// Private Inference (https://docs.privateinference.gg/api/chat-completions) as an
+// operator-funded Bok provider. Rolling Chat still settles with the user on chain;
+// this module only pays PI from the operator's own PI balance and reports the
+// charge PI confirmed. It never retries a paid call and never falls back to
+// another provider.
+export const PI_ORIGIN='https://privateinference.gg';
+export const PI_PROVIDER='private-inference';
+// PI's own output limits: it raises a smaller max_tokens to 16 and refuses more than 32,768.
+const MIN_OUTPUT_TOKENS=16,MAX_OUTPUT_TOKENS=32768;
+const FIELD=21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const modelPattern=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;   // no ':' — ':online' turns on web search
+const requestIdPattern=/^req_[A-Za-z0-9_-]{1,96}$/;
+const keyPattern=/^bok-[0-9a-f]{64}$/;
+const tariffPattern=/^[A-Za-z0-9._-]{1,64}$/;
+const integer=(n,max=Number.MAX_SAFE_INTEGER)=>Number.isSafeInteger(n)&&n>=0&&n<=max;
+const money=n=>typeof n==='string'&&/^(0|[1-9][0-9]{0,38})$/.test(n)&&BigInt(n)<2n**128n;
+const usableModel=id=>typeof id==='string'&&modelPattern.test(id)&&id!=='auto';
+
+// Closed diagnostic projection: categories, codes and ids only, never text PI or a supplier wrote.
+const owned=new WeakMap();
+const categories=new Set(['http-rejection','transport-unknown','response-json-invalid','charge-pending','billing-validation']);
+// Error codes PI's /v1/chat/completions returns (src/api/chat.ts); a supplier's own 429 arrives as upstream_error.
+const codes=new Set(['unauthorized','key_expired','key_disabled','key_limit_reached','invalid_request','invalid_privacy','unbounded_cost',
+ 'unsupported_parameter','unsupported_tool','model_not_available','no_session','session_closing','insufficient_funds','duplicate_request',
+ 'provider_unavailable','provider_unconfigured','upstream_invalid','upstream_unreachable','upstream_error','maintenance','internal_error','not_found']);
+const stages=new Set(['headers','response','usage','charge','bound']);
+function diagnosticError(category,{httpStatus=null,code=null,requestId=null,idempotencyKey=null,billingStage=null}={}){
+ const record=Object.freeze({provider:PI_PROVIDER,category:categories.has(category)?category:'transport-unknown',
+  httpStatus:Number.isInteger(httpStatus)&&httpStatus>=100&&httpStatus<=599?httpStatus:null,
+  code:typeof code==='string'&&codes.has(code)?code:null,
+  requestId:typeof requestId==='string'&&requestIdPattern.test(requestId)?requestId:null,
+  idempotencyKey:typeof idempotencyKey==='string'&&keyPattern.test(idempotencyKey)?idempotencyKey:null,
+  billingStage:category==='billing-validation'&&stages.has(billingStage)?billingStage:null});
+ const error=Error(record.category==='charge-pending'?'Private Inference has not confirmed the charge yet.':
+  record.category==='billing-validation'?'Private Inference billing validation failed.':
+  record.category==='http-rejection'?'Private Inference rejected the request.':
+  record.category==='response-json-invalid'?'Private Inference response JSON was invalid.':'Private Inference request outcome is unknown.');
+ owned.set(error,record);return error;
+}
+/** Only errors this module created carry a diagnostic; anything else yields null. */
+export function getPrivateInferenceDiagnostic(error){return owned.get(error)??null;}
+
+/** One logical model call of one Bok request. Derivable again from the billing
+ * journal (request id, call input digest, quoted model and output limit), so a
+ * lost response can be found in PI's statement without guessing. */
+export function privateInferenceIdempotencyKey({requestId,inputDigest,modelId,maxTokens}){
+ if(typeof requestId!=='string'||!/^0x[0-9a-f]{64}$/.test(requestId)||typeof inputDigest!=='string'||!/^[0-9a-f]{64}$/.test(inputDigest)||!usableModel(modelId)||!integer(maxTokens)||!maxTokens)throw Error('Invalid idempotency binding');
+ return 'bok-'+hash({v:1,provider:PI_PROVIDER,requestId,inputDigest,modelId,maxTokens});
+}
+
+/** PI transport. The key stays in this closure: it is never returned, logged or put in an error. */
+export function privateInferenceClient({apiKey,fetchImpl=fetch,origin=PI_ORIGIN,timeoutMs=600000}={}){
+ if(typeof apiKey!=='string'||!/^pi_[A-Za-z0-9_-]{16,256}$/.test(apiKey))throw Error('Configure PI_API_KEY locally');
+ if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000)throw Error('Invalid Private Inference timeout');
+ const send=async(resource,{method='GET',body,headers={}}={})=>fetchImpl(origin+resource,{method,redirect:'error',signal:AbortSignal.timeout(timeoutMs),
+  headers:{authorization:'Bearer '+apiKey,...(body===undefined?{}:{'content-type':'application/json'}),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ // Bounded read: an error body may echo the prompt, and only fixed fields leave this module.
+ const read=async(response,limit)=>{
+  const reader=response.body?.getReader();if(!reader)return null;const chunks=[];let length=0;
+  try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>limit)return null;chunks.push(value);}}
+  catch{return null;}finally{try{await reader.cancel();}catch{}}
+  try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{return null;}
+ };
+ const json=async(resource,options)=>{
+  let response;try{response=await send(resource,options);}catch{throw diagnosticError('transport-unknown');}
+  const body=await read(response,1048576);
+  if(response.status<200||response.status>=300)throw diagnosticError('http-rejection',{httpStatus:response.status,code:body?.error?.code});
+  if(!body||typeof body!=='object')throw diagnosticError('response-json-invalid',{httpStatus:response.status});
+  return body;
+ };
+ return {
+  models:()=>json('/v1/models'),
+  session:()=>json('/v1/session'),
+  request:id=>{if(!requestIdPattern.test(id))throw Error('Invalid Private Inference request id');return json('/v1/requests/'+id);},
+  async findRequestByIdempotencyKey(key){
+   if(!keyPattern.test(key))throw Error('Invalid idempotency key');
+   const rows=(await json('/v1/requests?limit=500')).data;if(!Array.isArray(rows))throw Error('Invalid Private Inference statement');
+   const found=rows.filter(row=>row?.client_request_id===key);
+   if(found.length>1)throw Error('Private Inference statement is ambiguous for this key');
+   if(!found.length)throw Error('Private Inference request not found in the current statement');
+   return found[0];
+  },
+  /** One POST, never repeated. Returns status, the PI headers and a bounded body. */
+  async complete(body,{idempotencyKey,privacy}){
+   let response;
+   try{response=await send('/v1/chat/completions',{method:'POST',body,headers:{'x-pi-privacy':privacy,'idempotency-key':idempotencyKey}});}
+   catch{throw diagnosticError('transport-unknown',{idempotencyKey});}
+   const headers={requestId:response.headers.get('x-pi-request-id'),model:response.headers.get('x-pi-model'),privacy:response.headers.get('x-pi-privacy'),tariff:response.headers.get('x-pi-tariff')};
+   return {status:response.status,headers,body:await read(response,8388608)};
+  },
+ };
+}
+
+/** The highest rate of each kind PI publishes for this model at this privacy
+ * level, in the 1e-9 units of metering.mjs. Long-context and cache-write rates
+ * are dearer than plain input, so the bound prices every input token at the
+ * dearest input-side rate and every output token at the dearest output rate. */
+function boundRates(spec,privacy){
+ const offer=spec?.pricing?.[privacy];
+ if(!offer||!Number.isSafeInteger(spec.context_length)||spec.context_length<=0)return null;
+ const tiers=[offer,...(offer.long_context?[offer.long_context]:[])];
+ const rate=value=>{if(typeof value!=='number'||!Number.isFinite(value)||value<0)throw Error('Unsupported model price');return price(String(value));};
+ const max=values=>values.reduce((a,b)=>a>b?a:b);
+ try{
+  const input=max(tiers.flatMap(t=>[t.input_usd_per_m,t.cached_input_usd_per_m??t.input_usd_per_m,t.cache_write_usd_per_m??t.input_usd_per_m].map(rate)));
+  const output=max(tiers.map(t=>rate(t.output_usd_per_m)));
+  const plain=[rate(offer.input_usd_per_m),output,rate(offer.cached_input_usd_per_m??offer.input_usd_per_m),rate(offer.cache_write_usd_per_m??offer.input_usd_per_m)];
+  return {inputBound:spec.context_length,input,output,plain};
+ }catch{return null;}
+}
+
+/** Billing facts PI confirmed for one call, bound to the journaled PI quote.
+ * The charge is PI's own (charged_micros), never recomputed from tokens: it
+ * must be a whole number of micro-dollars within the quoted maximum. */
+export function validatePrivateInferenceBilling(value,quote){
+ const {kind,providerId,modelId,promptTokens,completionTokens,charge,tariff,receipt}=value??{};
+ if(quote?.provider!==PI_PROVIDER||kind!==PI_PROVIDER||typeof providerId!=='string'||!requestIdPattern.test(providerId)||modelId!==quote.modelId||
+  !integer(promptTokens,quote.inputBound)||!integer(completionTokens,quote.maxTokens)||!money(charge)||(tariff!==null&&(typeof tariff!=='string'||!tariffPattern.test(tariff))))throw Error('Invalid provider billing record');
+ if(BigInt(charge)>quote.maximum)throw Error('Provider billing charge exceeds the quoted maximum');
+ const facts={kind,providerId,modelId,promptTokens,completionTokens,charge,tariff};
+ const expected='0x'+(BigInt(sha256(toUtf8Bytes(JSON.stringify(facts))))%FIELD).toString(16).padStart(64,'0');
+ if(BigInt(expected)===0n||(receipt!==undefined&&receipt!==expected))throw Error('Provider billing receipt mismatch');
+ return {...facts,receipt:expected};
+}
+
+/** Reconciliation input from PI's own statement (GET /v1/requests/{id}) for a
+ * call whose response was lost or whose charge was still pending. Only a final
+ * row of the exact original request counts: charged, or released or written off at zero. */
+export function privateInferenceBillingFromStatement({row,quote,idempotencyKey,privacy='zdr'}){
+ if(!row||typeof row!=='object')throw Error('Private Inference statement row required');
+ if(row.client_request_id!==idempotencyKey||!keyPattern.test(idempotencyKey))throw Error('Statement row is not the original request');
+ if(row.model!==quote.modelId||row.privacy!==privacy)throw Error('Statement row model or privacy changed');
+ if(row.status==='released'||row.status==='written_off'){
+  if(row.charged!==0)throw Error('Released request carries a charge');
+  return validatePrivateInferenceBilling({kind:PI_PROVIDER,providerId:row.id,modelId:row.model,promptTokens:0,completionTokens:0,charge:'0',tariff:row.tariff_version??null},quote);
+ }
+ if(row.status!=='charged')throw Error('Private Inference charge is not final');
+ if(!integer(row.charged))throw Error('Invalid statement charge');
+ return validatePrivateInferenceBilling({kind:PI_PROVIDER,providerId:row.id,modelId:row.model,promptTokens:row.input_tokens??0,completionTokens:row.output_tokens??0,charge:String(row.charged),tariff:row.tariff_version??null},quote);
+}
+
+// Summary calls carry the same policy fields as for Venice. PI has no portable
+// way to switch reasoning off, so the field is checked but not forwarded; the
+// cost bound does not depend on it (output is capped by max_tokens).
+/** Input tokens the quote pays for.
+ * - The catalog's context_length is the standard offer's when there is one; a
+ *   ZDR route may accept a longer prompt. So the bound is also at least what Bok
+ *   actually sends: one token per byte of the request JSON, plus room for the
+ *   chat template (no tokenizer encodes text in fewer than one byte a token).
+ * - PI rounds input and output up separately (src/tariff.ts charge), which can
+ *   come to one micro-dollar more than one rounding of the sum. The margin adds
+ *   input tokens worth at least one micro-dollar at the bound rate. */
+function inputTokenBound(rates,input,modelId){
+ const sent=Buffer.byteLength(JSON.stringify(completionBody(input,modelId,MAX_OUTPUT_TOKENS)))+4096+64*((input.messages?.length??0)+(input.tools?.length??0));
+ const margin=rates.input>0n?Number(ceilDiv(1000000000n,rates.input)):0;
+ const bound=Math.max(rates.inputBound,sent)+margin;
+ if(!Number.isSafeInteger(bound)||bound>1000000000)throw Object.assign(Error('Unsupported model cost bound'),{code:'MODEL_UNAVAILABLE'});
+ return bound;
+}
+function checkSummaryPolicy(input){
+ if(!Object.hasOwn(input,'reasoningEffort'))return;
+ if(input.reasoningEffort!=='none'||!Object.hasOwn(input,'cheaperThan')||!Array.isArray(input.tools)||input.tools.length)throw Error('Invalid summary reasoning policy');
+}
+function completionBody(input,modelId,maxTokens){
+ return {model:modelId,messages:input.messages,...(Array.isArray(input.tools)&&input.tools.length?{tools:input.tools}:{}),max_tokens:maxTokens,stream:false};
+}
+
+/** Same port as veniceMeteredProvider: canFitInput, quote, execute, invocation. */
+export function privateInferenceMeteredProvider({client,model,privacy='zdr',requestId}){
+ if(!usableModel(model))throw Error('Configure an explicit Private Inference model (not auto, no :online)');
+ if(privacy!=='zdr')throw Error('Only ZDR is supported for Bok');
+ const holds=new Map();let readiness=Promise.resolve();
+ const specFor=(catalog,modelId)=>usableModel(modelId)?catalog?.data?.find(m=>m?.id===modelId)??null:null;
+ function scoped({catalogue,requestId}){
+  const quote=async(input,available)=>{
+   const modelId=input.modelId??model;checkSummaryPolicy(input);
+   if(!usableModel(modelId))throw Object.assign(Error('Unsupported model'),{code:'MODEL_UNAVAILABLE'});
+   const catalog=await catalogue();const rates=boundRates(specFor(catalog,modelId),privacy);
+   if(!rates)throw Object.assign(Error('Unsupported model cost bound'),{code:'MODEL_UNAVAILABLE'});
+   const inputBound=inputTokenBound(rates,input,modelId);
+   if(!integer(input.maxTokens)||input.maxTokens<MIN_OUTPUT_TOKENS)throw Error('Requested output limit is below Private Inference minimum');
+   if(typeof available!=='bigint'||available<=0n)throw Error('Invalid invocation credit budget');
+   const cost=tokens=>ceilDiv(BigInt(inputBound)*rates.input+BigInt(tokens)*rates.output,1000000000n);
+   const minimum=cost(MIN_OUTPUT_TOKENS);
+   const insufficient=()=>Object.assign(Error('Insufficient plugin balance'),{code:'INSUFFICIENT_BALANCE',userMessage:'This model needs at least '+(Number(minimum)/1e6).toFixed(6)+' USDC available to reserve a call. Only actual usage is charged; unused funds return to your balance.'});
+   if(available<minimum)throw insufficient();
+   const inputCost=BigInt(inputBound)*rates.input;
+   const affordable=rates.output===0n?BigInt(MAX_OUTPUT_TOKENS):(available*1000000000n-inputCost)/rates.output;
+   const maxTokens=Number([affordable,BigInt(input.maxTokens),BigInt(MAX_OUTPUT_TOKENS)].reduce((a,b)=>a<b?a:b));
+   if(maxTokens<MIN_OUTPUT_TOKENS)throw insufficient();
+   const q={provider:PI_PROVIDER,modelId,inputBound,maxTokens,inputPrice:rates.input,outputPrice:rates.output,cachePrice:null,maximum:cost(maxTokens)};
+   if(q.maximum>available)throw insufficient();
+   if(Object.hasOwn(input,'cheaperThan')){
+    const primary=input.cheaperThan??model,main=boundRates(specFor(catalog,primary),privacy);
+    if(!main||primary===modelId)throw Error('Summary model must be cheaper');
+    if(rates.plain.some((r,i)=>r>main.plain[i])||!rates.plain.some((r,i)=>r<main.plain[i]))throw Error('Summary model must be cheaper');
+   }
+   return q;
+  };
+  const execute=async(input,quote)=>{
+   if(quote?.provider!==PI_PROVIDER||!usableModel(quote.modelId))throw Error('Private Inference quote required');
+   const idempotencyKey=privateInferenceIdempotencyKey({requestId:requestId??'0x'+'0'.repeat(64),inputDigest:hash(input),modelId:quote.modelId,maxTokens:quote.maxTokens});
+   const reply=await measureBokStage('provider.completion',()=>client.complete(completionBody(input,quote.modelId,quote.maxTokens),{idempotencyKey,privacy}));
+   const {status,headers,body}=reply;
+   const headerId=typeof headers.requestId==='string'&&requestIdPattern.test(headers.requestId)?headers.requestId:null;
+   if(status<200||status>=300)throw diagnosticError('http-rejection',{httpStatus:status,code:body?.error?.code,requestId:headerId,idempotencyKey});
+   if(!body||typeof body!=='object')throw diagnosticError('response-json-invalid',{httpStatus:status,requestId:headerId,idempotencyKey});
+   const fail=(billingStage,requestId=headerId)=>diagnosticError('billing-validation',{httpStatus:status,billingStage,requestId,idempotencyKey});
+   const pi=body.pi;
+   // The body's id is the one PI's statement knows; it must agree with the header.
+   if(!headerId||pi?.request_id!==headerId)throw fail('headers',null);
+   if(headers.model!==quote.modelId||headers.privacy!==privacy||(headers.tariff!==null&&!tariffPattern.test(headers.tariff)))throw fail('headers');
+   if(pi.pending===true)throw diagnosticError('charge-pending',{httpStatus:status,requestId:headerId,idempotencyKey});
+   const message=body.choices?.[0]?.message,usage=body.usage;
+   if(pi.pending!==false||message?.role!=='assistant')throw fail('response');
+   if(!integer(usage?.prompt_tokens)||!integer(usage?.completion_tokens))throw fail('usage');
+   if(usage.prompt_tokens>quote.inputBound||usage.completion_tokens>quote.maxTokens)throw fail('bound');
+   if(!integer(pi.charged_micros))throw fail('charge');
+   let billing;
+   try{billing=validatePrivateInferenceBilling({kind:PI_PROVIDER,providerId:headerId,modelId:quote.modelId,promptTokens:usage.prompt_tokens,completionTokens:usage.completion_tokens,charge:String(pi.charged_micros),tariff:headers.tariff},quote);}
+   catch{throw fail('bound');}
+   const finishReason=veniceFinishReason(body.choices[0].finish_reason);
+   return {message,charge:BigInt(billing.charge),receipt:billing.receipt,billing,...(finishReason?{finishReason}:{})};
+  };
+  const canFitInput=async input=>{
+   const modelId=input.modelId??model,rates=boundRates(specFor(await catalogue(),modelId),privacy);
+   if(!rates||!integer(input.maxTokens)||input.maxTokens<MIN_OUTPUT_TOKENS)return false;
+   // At least one token per byte of the exact outgoing JSON, plus the output limit.
+   const maxTokens=Math.min(input.maxTokens,MAX_OUTPUT_TOKENS);
+   return Buffer.byteLength(JSON.stringify(completionBody(input,modelId,maxTokens)))+maxTokens<=rates.inputBound;
+  };
+  return {providerKind:PI_PROVIDER,quote,execute,canFitInput};
+ }
+ let shared;
+ const fresh=()=>shared??=(measureBokStage('provider.catalogue',()=>client.models()).finally(()=>{shared=undefined;}));
+ const base=scoped({catalogue:fresh,requestId});
+ return {
+  ...base,
+  /** Startup check, no paid call: the key is accepted and every configured model has a ZDR offer PI can price. */
+  async assertReady(models=[model]){
+   const catalog=await client.models();
+   for(const id of models)if(!boundRates(specFor(catalog,id),privacy))throw Error('Private Inference model has no priced ZDR offer');
+   try{await client.session();}catch(error){throw Error('Private Inference key rejected or no balance session ('+(getPrivateInferenceDiagnostic(error)?.httpStatus??'network')+')');}
+  },
+  /** One admitted Bok request: one catalogue snapshot and one operator-credit
+   * allocation. Concurrent requests cannot both count the same PI balance. */
+  invocation({requestId:invocationId}={}){
+   let budget,remaining=0n,closed=false,inflight=false,uncertain=0n,admission,snapshot;
+   const key=Symbol('private inference invocation');
+   const one=scoped({catalogue:()=>snapshot??=client.models().then(structuredClone),requestId:invocationId});
+   const admit=()=>{
+    if(admission)return admission;
+    admission=readiness.then(async()=>{
+     const held=[...holds.values()].reduce((a,b)=>a+b,0n),session=await measureBokStage('provider.balance',()=>client.session());
+     if(!integer(session?.available)||BigInt(session.available)-held<budget)throw Error('Operator Private Inference credit needs funding');
+     if(closed)throw Error('Provider invocation closed');
+     remaining=budget;holds.set(key,remaining);
+    });
+    readiness=admission.catch(()=>{});return admission;
+   };
+   // PI refused before holding anything (no request id, balance/key-limit/duplicate):
+   // nothing can have been charged, so the allocation need not stay held here.
+   const tookNoHold=error=>{const d=getPrivateInferenceDiagnostic(error);return d?.category==='http-rejection'&&d.requestId===null&&[402,403,409].includes(d.httpStatus);};
+   return {
+    providerKind:PI_PROVIDER,
+    canFitInput(input){if(closed)throw Error('Provider invocation closed');return one.canFitInput(input);},
+    async quote(input,available){
+     if(closed||inflight||uncertain)throw Error('Provider invocation unavailable');
+     if(typeof available!=='bigint'||available<=0n||available>BigInt(Number.MAX_SAFE_INTEGER))throw Error('Invalid invocation credit budget');
+     if(budget!==undefined&&available>budget)throw Error('Invocation credit budget increased');
+     return one.quote(input,available);
+    },
+    async beforeDispatch(quote,available){
+     if(closed||inflight||uncertain)throw Error('Provider invocation unavailable');
+     if(budget===undefined){if(typeof available!=='bigint'||available<=0n||available>BigInt(Number.MAX_SAFE_INTEGER))throw Error('Invalid invocation credit budget');budget=available;}
+     await admit();
+     if(typeof quote?.maximum!=='bigint'||quote.maximum<=0n||quote.maximum>remaining)throw Error('Operator Private Inference credit unavailable');
+    },
+    async execute(input,quote){
+     if(closed||inflight||uncertain||!admission||quote.maximum>remaining)throw Error('Operator Private Inference credit unavailable');
+     inflight=true;
+     try{await admission;const result=await one.execute(input,quote);remaining-=result.charge;holds.set(key,remaining);return result;}
+     catch(error){if(!tookNoHold(error))uncertain=quote.maximum;throw error;}
+     finally{inflight=false;}
+    },
+    close(){
+     if(inflight)throw Error('Provider invocation is still executing');closed=true;
+     // A possibly charged call keeps its maximum held until reconciliation.
+     if(uncertain)holds.set(key,uncertain);else holds.delete(key);
+    },
+   };
+  },
+ };
+}

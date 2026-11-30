@@ -24,6 +24,7 @@ import {startEscrowService,runPrivateBokRequest,reconcileHostedBilling,isHostedT
 import {bokReceiptClaims} from './private-bok-metering.mjs';
 import {meteredModel} from './metering.mjs';
 import {veniceMeteredProvider} from './venice-metered.mjs';
+import {privateInferenceClient,privateInferenceMeteredProvider} from './private-inference.mjs';
 import {createAgent} from './agent.mjs';
 import {rollingConversation} from './conversation.mjs';
 import {bokRunner} from './bok.mjs';
@@ -60,11 +61,33 @@ export async function initializeHostedNativeProver(options){
  return options;
 }
 
+/** Bok's model provider for the Rolling hosted service. Venice stays the default.
+ * BOK_PROVIDER=private-inference selects Private Inference, paid from the
+ * operator's own PI balance; a broken PI configuration refuses to start rather
+ * than send anything to Venice. The returned object never carries the key. */
+export function selectBokProvider(env=process.env,{fetchImpl}={}){
+ const kind=env.BOK_PROVIDER??'venice';
+ if(kind==='venice')return {kind,create:()=>veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL||undefined,autoTopUp:false})};
+ if(kind!=='private-inference')throw Error('Unsupported BOK_PROVIDER');
+ const modelId=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+ assert(typeof env.PI_API_KEY==='string'&&/^pi_[A-Za-z0-9_-]{16,256}$/.test(env.PI_API_KEY),'Configure PI_API_KEY locally');
+ assert(typeof env.PI_MODEL==='string'&&modelId.test(env.PI_MODEL)&&env.PI_MODEL!=='auto','Configure an explicit PI_MODEL (not auto, no :online)');
+ assert(typeof env.PI_SUMMARY_MODEL==='string'&&modelId.test(env.PI_SUMMARY_MODEL)&&env.PI_SUMMARY_MODEL!=='auto'&&env.PI_SUMMARY_MODEL!==env.PI_MODEL,'Configure a cheaper PI_SUMMARY_MODEL');
+ assert((env.PI_PRIVACY??'zdr')==='zdr','Only PI_PRIVACY=zdr is supported');
+ const apiKey=env.PI_API_KEY,model=env.PI_MODEL;
+ return {kind,modelId:model,summaryModelId:env.PI_SUMMARY_MODEL,
+  create:()=>{
+   const provider=privateInferenceMeteredProvider({client:privateInferenceClient({apiKey,...(fetchImpl?{fetchImpl}:{})}),model});
+   return {...provider,assertReady:()=>provider.assertReady([model,env.PI_SUMMARY_MODEL])};
+  }};
+}
+
 /** Composition root: only this module knows which implementations are selected. */
 export async function runHostedService({config,env=process.env,onError=error=>console.error('Plugin action failed:',error.message)}) {
  const nativeProverThreads=hostedNativeProverThreads(config);
   assert(config.applicationProfile===undefined||config.applicationProfile==='rolling','Unsupported hosted application profile');
   if(config.applicationProfile==='rolling')return runRollingHostedService({config,env,onError});
+  if((env.BOK_PROVIDER??'venice')!=='venice')throw Error('BOK_PROVIDER is supported only by the Rolling hosted service');
   if(!env.VENICE_WALLET_PRIVATE_KEY)throw Error('Configure VENICE_WALLET_PRIVATE_KEY locally before starting the service');
   const repository=env.PLUGIN_REPOSITORY||config.repository,api=githubApi({token:env.GITHUB_TOKEN}),allowWrites=env.PLUGIN_GITHUB_WRITES==='true';
   if(allowWrites&&!env.GITHUB_TOKEN)throw Error('Configure GITHUB_TOKEN before enabling repository writes');
@@ -351,10 +374,13 @@ export async function runRollingHostedService({config,env=process.env,onError=()
   const board={close:()=>rawBoard.close(),pending:(...args)=>indexed(()=>rawBoard.pending(...args)),readRequest:(...args)=>indexed(()=>rawBoard.readRequest(...args))};
   const rawConversation=rollingConversation({index,node,scope:indexScope,development:config.development,confirmationTier:'proposed'});
   const conversation=measureBokObjectStages({load:input=>indexed(async()=>{const history=await rawConversation.load(input);return {...history,assertCurrent:()=>measureBokStage('conversation.assertCurrent',()=>indexed(()=>history.assertCurrent()))};})},'conversation');
-  const summaryModelId=env.VENICE_SUMMARY_MODEL||config.summaryModelId;
+  const bokProvider=selectBokProvider(env);
+  const summaryModelId=bokProvider.kind==='venice'?env.VENICE_SUMMARY_MODEL||config.summaryModelId:bokProvider.summaryModelId;
   assert(typeof summaryModelId==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(summaryModelId),'Cheaper summary model required');
-  assert(env.VENICE_WALLET_PRIVATE_KEY,'Provider key required');
-  assert(env.VENICE_AUTO_TOP_UP!=='true','Fund provider credits separately before hosted request execution');
+  if(bokProvider.kind==='venice'){
+   assert(env.VENICE_WALLET_PRIVATE_KEY,'Provider key required');
+   assert(env.VENICE_AUTO_TOP_UP!=='true','Fund provider credits separately before hosted request execution');
+  }
   const repository=env.PLUGIN_REPOSITORY||config.repository,api=githubApi({token:env.GITHUB_TOKEN}),allowWrites=env.PLUGIN_GITHUB_WRITES==='true';
   assert(!allowWrites||env.GITHUB_TOKEN);
   const workspaceRoot=path.join(config.stateDirectory,'thread-repositories'),outputRoot=path.join(config.stateDirectory,'static-artifacts');
@@ -377,7 +403,7 @@ export async function runRollingHostedService({config,env=process.env,onError=()
   const repositories=threadRepositories({directory:workspaceRoot,namespace:repositoryNamespace,lease,startEmpty:true,ensureThread:mirror?input=>publicationOperation(()=>mirror.ensureThread(input)):undefined,connections:mirror?{connectionFor:mirror.connectionFor,readConnected:threadId=>publicationOperation(()=>mirror.readConnected(threadId))}:undefined,
    validateRevision:input=>generatedExecution(()=>execution.execute(input)),onAccepted:receipt=>publicationOperation(()=>publishAcceptedRevision({publication,mirror,receipt}))});
   await api('GET','/repos/'+repository);
-  const provider=veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL||undefined,autoTopUp:false});
+  const provider=bokProvider.create();await provider.assertReady?.();
   recoverPending=hostedRecoveryScanner({directory:config.stateDirectory,scope,pluginId:config.pluginId,board,lease});
   server=await startEscrowService({descriptor,profile:'rolling',concurrency:2,board,recoverPending,host:config.host??'127.0.0.1',port:config.port??8787,
    onError:error=>onError(hostedRequestFailure(error)),
@@ -389,7 +415,7 @@ export async function runRollingHostedService({config,env=process.env,onError=()
     const escrow=measureBokObjectStages(serializeHostedEscrow(rawEscrow,walletOperation),'escrow');
     const limits=store.read().privateBok?.limits??{maxCalls:16,maxTokens:65536,maxInputBytes:262144,...config.limits};
     const admitted=admittedRepositorySession(repositories,{threadId:request.threadId,invocationId:request.requestId,repository});
-    const toolbox=githubToolbox({repository,api,repositories:{open:admitted.open}}),invocationProvider=provider.invocation();
+    const toolbox=githubToolbox({repository,api,repositories:{open:admitted.open}}),invocationProvider=provider.invocation({requestId:request.requestId});
     try{return await runPrivateBokRequest({request,board:measureBokObjectStages(board,'board'),escrow,store,provider:invocationProvider,conversation,accountingMode:'invocation-v1',claimReceipt,admitThread:mirror?()=>measureBokStage('repository.admit',()=>admitted.admit()):undefined,limits,recoverAccepted:current=>recoverAcceptedHostedRevision({repositories,repository,request:current}),runAgent:async({model,conversation,...input})=>
      bokRunner({runner:createAgent({model,toolbox,conversation,summaryModelId,maxCalls:limits.maxCalls??16,maxTokens:limits.maxTokens??65536,instructions:'You are bok, the board development assistant. Answer the explicit request. Each thread has its own persistent source repository. Split substantial applications into focused source files and make targeted edits to existing files. Do not rewrite the entire application in one tool call. For static applications, provide package.json with a build script, explicit Node tests, and dist output. A requested self-contained HTML page can remain one published index.html; keep dependency-free build/test support in source and copy the page to dist/index.html, without adding a framework. Use finish_workspace when the requested edits are complete to run isolated Node tests, builds and browser scenarios; repair any failures before finishing. The isolated build/test runner has Node, no network, and no dependency installation. '+HOSTING_GUIDANCE+' Preserve the explicit expected states and activation sequences in the latest request; never change expected values to match incorrect behavior. Node test success alone does not verify browser behavior. Host validation saves accepted revisions; tools cannot alter permissions or deploy. '+ARTIFACT_API_GUIDANCE})}).run(input)});
     }finally{invocationProvider.close();await admitted.close();}
