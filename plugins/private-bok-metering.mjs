@@ -31,7 +31,7 @@ export function retainedBokResponse(value){
 const quoteJSON=q=>({...q,inputPrice:String(q.inputPrice),outputPrice:String(q.outputPrice),cachePrice:q.cachePrice===null?null:String(q.cachePrice),maximum:String(q.maximum)});
 // A saved quote belongs to the provider that made it. After a restart with another
 // provider it is refused here, before the call is marked possibly sent.
-const sameProvider=(port,quote)=>{if((quote?.provider??'venice')!==(port?.providerKind??'venice'))throw Error('Saved quote belongs to another provider');};
+const sameProvider=(port,quote)=>{if(port?.acceptsQuote?!port.acceptsQuote(quote):(quote?.provider??'venice')!==(port?.providerKind??'venice'))throw Error('Saved quote belongs to another provider');};
 function quoteRecord(value,available,requested,limits){
  const {provider,modelId,inputBound,maxTokens,inputPrice,outputPrice,cachePrice,maximum}=value??{};
  // Quotes without a provider are Venice's, as is every journal written before Private Inference.
@@ -512,19 +512,35 @@ function invocationMetering({provider,escrow,store,binding,cap,savedCaps,claimRe
    if(total()+amount(c.quote.maximum)>allowance())throw Error('Invocation allowance exceeded');
    // Preflight failures are known not to have dispatched a paid request. Only
    // the durable write immediately before execute crosses that boundary.
-   sameProvider(provider,c.quote);await reserved();await provider.beforeDispatch?.(quoteFor(c),amount(c.available));
-   await setCall(id,{phase:'possibly-sent'});
-   let result;
-   try{
-    result=await provider.execute(frozen,quoteFor(c));const b=billingFor(id,result?.billing);
-    if(result.charge!==BigInt(b.charge)||result.receipt!==b.receipt)throw Error('Provider result mismatch');
-    let finishReason=veniceFinishReason(result.finishReason),response;try{response=retainedBokResponse(result.message);}catch{response={role:'assistant',content:null};finishReason='invalid';}
-    const responseDigest=hash({inputDigest,billingReceipt:b.receipt,message:response,finishReason:finishReason??null});
-    await claimReceipt({identity:binding,callId:id,billing:b},()=>setCall(id,{phase:'received',billing:b,response,responseDigest,...(finishReason?{finishReason}:{})}));
-   }catch(error){
-    if(journal().calls[id].phase==='received')throw Error('Response retained; resume accounting');
-    const diagnostic=providerDiagnostic(error)??privateInferenceReceivedDiagnostic(result);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
-    throw Error('Provider outcome unknown; original receipt required');
+   // A provider with a fallback may requote a call once: one that was not sent, or
+   // one the first provider proved it did not charge. The new quote is saved
+   // before anything is sent on it; a crash before that leaves the call unknown.
+   const requote=async(error,dispatched)=>{
+    const j=journal(),old=j.calls[id];if(old.fallback||!provider.fallbackQuote)return false;
+    const available=amount(old.available),next=await provider.fallbackQuote(frozen,available,{error,dispatched,quote:quoteFor(old)});if(!next)return false;
+    const diagnostic=providerDiagnostic(error);
+    j.calls[id]={...old,phase:'quoted',quote:quoteJSON(quoteRecord(next,available,old.requestedTokens,cap)),fallback:{from:old.quote.provider??'venice',dispatched,...(diagnostic?{diagnostic}:{})}};
+    await save(j);c=j.calls[id];return true;
+   };
+   for(;;){
+    sameProvider(provider,c.quote);await reserved();
+    try{await provider.beforeDispatch?.(quoteFor(c),amount(c.available));}
+    catch(error){if(await requote(error,false))continue;throw error;}
+    await setCall(id,{phase:'possibly-sent'});
+    let result;
+    try{
+     result=await provider.execute(frozen,quoteFor(c));const b=billingFor(id,result?.billing);
+     if(result.charge!==BigInt(b.charge)||result.receipt!==b.receipt)throw Error('Provider result mismatch');
+     let finishReason=veniceFinishReason(result.finishReason),response;try{response=retainedBokResponse(result.message);}catch{response={role:'assistant',content:null};finishReason='invalid';}
+     const responseDigest=hash({inputDigest,billingReceipt:b.receipt,message:response,finishReason:finishReason??null});
+     await claimReceipt({identity:binding,callId:id,billing:b},()=>setCall(id,{phase:'received',billing:b,response,responseDigest,...(finishReason?{finishReason}:{})}));
+     break;
+    }catch(error){
+     if(journal().calls[id].phase==='received')throw Error('Response retained; resume accounting');
+     if(!result&&await requote(error,true).catch(()=>false))continue;
+     const diagnostic=providerDiagnostic(error)??privateInferenceReceivedDiagnostic(result);try{if(diagnostic)await setCall(id,{providerDiagnostic:diagnostic});}finally{await fence(id);}
+     throw Error('Provider outcome unknown; original receipt required');
+    }
    }
    return deliver(id,false);
   }),

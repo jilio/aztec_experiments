@@ -258,7 +258,8 @@ export async function runPrivateBokRequest({request,board,escrow,store,provider,
   const history=admittedHistory??await conversation.load(input);assert.equal(typeof history?.assertCurrent,'function');
   historyGuard=history.assertCurrent;return history;
  }}):undefined;
- const guardedProvider={...(provider.providerKind===undefined?{}:{providerKind:provider.providerKind}),quote:(...args)=>provider.quote(...args),beforeDispatch:async(...args)=>{
+ const guardedProvider={...(provider.providerKind===undefined?{}:{providerKind:provider.providerKind}),
+  ...(provider.fallbackQuote?{acceptsQuote:quote=>provider.acceptsQuote(quote),fallbackQuote:(...args)=>provider.fallbackQuote(...args)}:{}),quote:(...args)=>provider.quote(...args),beforeDispatch:async(...args)=>{
   const final=await board.readRequest(request.postId);
   assert(final?.usable&&!final.replied&&final.requestId===request.requestId&&final.target===request.target&&final.pluginId===request.pluginId,'Invocation changed before provider execution');
   if(conversation){assert(historyGuard,'Conversation must be captured before billing');await historyGuard();}

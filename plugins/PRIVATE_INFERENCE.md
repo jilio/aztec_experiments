@@ -31,6 +31,51 @@ own spending limit cannot be read this way; a key that has reached it is refused
 A call quoted by one provider is never sent through the other: after a restart with a different `BOK_PROVIDER`,
 a saved quote is refused before the call is marked sent.
 
+## Venice as the fallback (opt-in)
+
+```sh
+BOK_FALLBACK=venice
+VENICE_WALLET_PRIVATE_KEY=...      # with credits bought in advance: the service does not top up by itself
+VENICE_MODEL=<stand-in for PI_MODEL>
+VENICE_SUMMARY_MODEL=<stand-in for PI_SUMMARY_MODEL>
+```
+
+PI takes every call first. Venice takes a call only when it cannot be paid for twice:
+
+| What happened at PI | Goes to Venice |
+| --- | --- |
+| Catalog or balance cannot be read, the operator's PI credit is too low | Yes: nothing was sent |
+| Refused before any hold: `401`, `402`, `403`, `404`, `429` without a request id, `503 maintenance` | Yes |
+| `429` or `5xx` with a request id (the supplier is overloaded or down) | Yes, if PI's statement (`GET /v1/requests/{id}`) shows the call released at zero |
+| Lost response, timeout, `502 upstream_unreachable`, pending or confirmed charge, `409 duplicate_request`, `400` | No: stopped for reconciliation, as without a fallback |
+
+The journal saves the Venice quote before Venice is called, with PI's diagnostic under `fallback`. A call switches
+once, and the rest of that Bok request stays on Venice; the next request starts with PI again. The user is charged
+what the provider that answered charged, within the same reservation. A model the user named with `--model=` has no
+stand-in and is not switched, nor is a prompt that does not fit the Venice model.
+
+With the fallback on, the service also starts while PI is unreachable; a wrong key or model still stops it. A
+timeout is not covered: a call PI accepted and never answered stops after the client's ten minutes. The prompt of a
+switched call goes to Venice under Venice's own data policy.
+
+## Topping up the operator's PI balance
+
+`plugins/private-inference-cli.mjs` does for PI what `venice-cli.mjs` does for Venice, so steps 1 to 3 of the treasury
+flow (`withdraw-earnings`, `redeem-earnings`, `treasury.mjs`) stay as they are and only the recipient changes:
+
+```sh
+PI_WALLET_PRIVATE_KEY=...          # a dedicated Base wallet holding USDC; it needs no ETH
+PI_MAX_TOP_UP_USD=5
+node --env-file=plugins/.env plugins/private-inference-cli.mjs address      # the recipient for treasury.mjs
+node --env-file=plugins/.env plugins/private-inference-cli.mjs top-up 5     # buy credit over x402
+node --env-file=plugins/.env plugins/private-inference-cli.mjs status
+```
+
+The signed payment is saved (`PI_TOP_UP_JOURNAL`, default `wallets/pi-top-up.json`) before it is sent. After a lost answer,
+run the same command again: it sends the same payment, which Base accepts once. A new payment starts only after the
+old one expired and a final Base block (`BASE_RPC_URL`) shows it was never taken, which can take half an hour. The
+saved payment is sent only with the same key, wallet and amount.
+
 The model must support function tools. PI's catalog does not say which models do, so check it in the smoke run
 below before switching real traffic.
 
@@ -89,8 +134,8 @@ Venice journal) keeps its exact Venice token-price validation. One PI request id
 
 ## When the outcome is not a confirmed charge
 
-The call is fenced exactly as an unknown Venice call is: no second paid call, no other provider, no change to the
-settlement rules. The journal keeps a closed diagnostic: category, HTTP status, PI error code from a fixed list,
+The call is fenced exactly as an unknown Venice call is: no second paid call, no other provider (unless the fallback
+above is on and the call is proved uncharged), no change to the settlement rules. The journal keeps a closed diagnostic: category, HTTP status, PI error code from a fixed list,
 the PI request id when PI sent one, and the idempotency key. No response text is kept.
 
 | Outcome | Request id known | Next step |
@@ -128,11 +173,10 @@ failed), the call is fenced with a `received-unaccounted` diagnostic that keeps 
 
 ## Tests
 
-`plugins/test/private-inference.test.mjs` runs against an in-process PI stub with synthetic data; it makes no
-network request and needs no key.
+The tests run against in-process PI and Venice stubs with synthetic data; they make no network request and need no key.
 
 ```sh
-NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs
+NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/bok-fallback.test.mjs
 NODE_BACKEND=js npm run test:plugins
 ```
 

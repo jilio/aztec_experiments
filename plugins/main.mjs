@@ -24,7 +24,8 @@ import {startEscrowService,runPrivateBokRequest,reconcileHostedBilling,isHostedT
 import {bokReceiptClaims} from './private-bok-metering.mjs';
 import {meteredModel} from './metering.mjs';
 import {veniceMeteredProvider} from './venice-metered.mjs';
-import {privateInferenceClient,privateInferenceMeteredProvider} from './private-inference.mjs';
+import {privateInferenceClient,privateInferenceMeteredProvider,getPrivateInferenceDiagnostic} from './private-inference.mjs';
+import {bokFallback,veniceInputFor} from './bok-fallback.mjs';
 import {createAgent} from './agent.mjs';
 import {rollingConversation} from './conversation.mjs';
 import {bokRunner} from './bok.mjs';
@@ -64,9 +65,11 @@ export async function initializeHostedNativeProver(options){
 /** Bok's model provider for the Rolling hosted service. Venice stays the default.
  * BOK_PROVIDER=private-inference selects Private Inference, paid from the
  * operator's own PI balance; a broken PI configuration refuses to start rather
- * than send anything to Venice. The returned object never carries the key. */
+ * than send anything to Venice. BOK_FALLBACK=venice lets Venice take the calls PI
+ * cannot (bok-fallback.mjs). The returned object never carries the key. */
 export function selectBokProvider(env=process.env,{fetchImpl}={}){
- const kind=env.BOK_PROVIDER??'venice';
+ const kind=env.BOK_PROVIDER??'venice',fallback=env.BOK_FALLBACK||undefined;
+ if(fallback!==undefined&&(fallback!=='venice'||kind!=='private-inference'))throw Error('BOK_FALLBACK supports only venice, with BOK_PROVIDER=private-inference');
  if(kind==='venice')return {kind,create:()=>veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL||undefined,autoTopUp:false})};
  if(kind!=='private-inference')throw Error('Unsupported BOK_PROVIDER');
  const modelId=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
@@ -74,11 +77,28 @@ export function selectBokProvider(env=process.env,{fetchImpl}={}){
  assert(typeof env.PI_MODEL==='string'&&modelId.test(env.PI_MODEL)&&env.PI_MODEL!=='auto','Configure an explicit PI_MODEL (not auto, no :online)');
  assert(typeof env.PI_SUMMARY_MODEL==='string'&&modelId.test(env.PI_SUMMARY_MODEL)&&env.PI_SUMMARY_MODEL!=='auto'&&env.PI_SUMMARY_MODEL!==env.PI_MODEL,'Configure a cheaper PI_SUMMARY_MODEL');
  assert((env.PI_PRIVACY??'zdr')==='zdr','Only PI_PRIVACY=zdr is supported');
- const apiKey=env.PI_API_KEY,model=env.PI_MODEL;
- return {kind,modelId:model,summaryModelId:env.PI_SUMMARY_MODEL,
+ if(fallback){
+  for(const name of ['VENICE_WALLET_PRIVATE_KEY','VENICE_MODEL','VENICE_SUMMARY_MODEL'])assert(env[name],'BOK_FALLBACK=venice needs '+name);
+  assert(env.VENICE_AUTO_TOP_UP!=='true','Fund provider credits separately before hosted request execution');
+ }
+ const apiKey=env.PI_API_KEY,model=env.PI_MODEL,summaryModel=env.PI_SUMMARY_MODEL;
+ return {kind,modelId:model,summaryModelId:summaryModel,...(fallback?{fallback}:{}),
   create:()=>{
    const provider=privateInferenceMeteredProvider({client:privateInferenceClient({apiKey,...(fetchImpl?{fetchImpl}:{})}),model});
-   return {...provider,assertReady:()=>provider.assertReady({summaryModel:env.PI_SUMMARY_MODEL})};
+   const assertReady=()=>provider.assertReady({summaryModel});
+   if(!fallback)return {...provider,assertReady};
+   const secondary=veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL,autoTopUp:false});
+   return {...bokFallback({primary:provider,secondary,mapInput:veniceInputFor({model,summaryModel,fallbackModel:env.VENICE_MODEL,fallbackSummaryModel:env.VENICE_SUMMARY_MODEL}),
+     onSwitch:()=>console.warn('Private Inference could not take a call; this request continues on Venice')}),
+    // PI being down is what the fallback is for; a wrong key or model still stops the start.
+    async assertReady(){
+     try{await assertReady();}
+     catch(error){
+      const d=getPrivateInferenceDiagnostic(error)??getPrivateInferenceDiagnostic(error?.cause);
+      if(d?.category!=='transport-unknown'&&!(d?.httpStatus>=500))throw error;
+      console.warn('Private Inference is unreachable; starting on the Venice fallback');
+     }
+    }};
   }};
 }
 

@@ -7,8 +7,8 @@ import {veniceFinishReason} from './venice-diagnostics.mjs';
 // Private Inference (https://docs.privateinference.gg/api/chat-completions) as an
 // operator-funded Bok provider. Rolling Chat still settles with the user on chain;
 // this module only pays PI from the operator's own PI balance and reports the
-// charge PI confirmed. It never retries a paid call and never falls back to
-// another provider.
+// charge PI confirmed. It never retries a paid call; bok-fallback.mjs decides
+// whether another provider may take one PI did not charge.
 export const PI_ORIGIN='https://privateinference.gg';
 export const PI_PROVIDER='private-inference';
 // PI's own output limits: it raises a smaller max_tokens to 16 and refuses more than 32,768.
@@ -267,7 +267,7 @@ export function privateInferenceMeteredProvider({client,model,privacy='zdr',requ
    if(!main||(summaryModel!==undefined&&!summary))throw Error('Private Inference model has no priced ZDR offer');
    if(summary&&!cheaper(summary,main))throw Error('PI_SUMMARY_MODEL must be cheaper than PI_MODEL at every published rate');
    let session;
-   try{session=await client.session();}catch(error){throw Error('Private Inference key rejected or no balance session ('+(getPrivateInferenceDiagnostic(error)?.httpStatus??'network')+')');}
+   try{session=await client.session();}catch(error){throw Error('Private Inference key rejected or no balance session ('+(getPrivateInferenceDiagnostic(error)?.httpStatus??'network')+')',{cause:error});}
    if(sessionCredit(session)<=0n||session.available<=0)throw Error('Operator Private Inference session has no credit');
   },
   /** One admitted Bok request: one catalogue snapshot and one operator-credit
@@ -316,6 +316,17 @@ export function privateInferenceMeteredProvider({client,model,privacy='zdr',requ
      try{await admission;const result=await one.execute(input,quote);remaining-=result.charge;holds.set(key,remaining);return result;}
      catch(error){if(!tookNoHold(error))uncertain=quote.maximum;throw error;}
      finally{inflight=false;}
+    },
+    /** True only when PI cannot have charged this failed call: it refused before
+     * holding anything, or held it and its own statement shows it released at zero.
+     * 409 duplicate_request is about an earlier call that may have been charged. */
+    async provesUncharged(error){
+     const d=getPrivateInferenceDiagnostic(error);if(d?.category!=='http-rejection')return false;
+     if(d.requestId===null)return tookNoHold(error)&&([401,402,403,404,429].includes(d.httpStatus)||d.code==='maintenance');
+     if(d.httpStatus!==429&&d.httpStatus<500)return false;
+     let row;try{row=await client.request(d.requestId);}catch{return false;}
+     if(row?.id!==d.requestId||row.client_request_id!==d.idempotencyKey||row.status!=='released'||row.charged!==0)return false;
+     uncertain=0n;return true;
     },
     close(){
      if(inflight)throw Error('Provider invocation is still executing');closed=true;
