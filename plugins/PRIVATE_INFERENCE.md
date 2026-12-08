@@ -71,13 +71,29 @@ node --env-file=plugins/.env plugins/private-inference-cli.mjs top-up 5     # bu
 node --env-file=plugins/.env plugins/private-inference-cli.mjs status
 ```
 
-The signed payment is saved (`PI_TOP_UP_JOURNAL`, default `wallets/pi-top-up.json`) before it is sent. After a lost answer,
+Or pay with USDC on Ethereum, where earnings already are after `redeem-earnings`, without moving them to Base:
+
+```sh
+node --env-file=plugins/.env plugins/private-inference-cli.mjs top-up-ethereum 5
+```
+
+This is one deposit into [Inference Money](https://github.com/Galactica-corp/inference-money)'s bridge to Aztec that only
+PI can claim; the wallet needs USDC and some ETH for gas, and no Aztec account. The first run sends one more transaction:
+it lets Permit2 move the wallet's USDC, without a limit, against a signature of this wallet. Amounts are 1, 5, 10, 50, 100,
+500, 1000 or 5000 USD. The bridge's addresses are fixed in the code, and the permit is built from checked fields, so the
+money can only go into that bridge. Who can claim it there is fixed by a hash PI prepares, which this command cannot check:
+it trusts PI for that, as for the balance itself. A transaction is not sent if its gas could cost more than `PI_MAX_GAS_ETH`
+(default 0.01). The
+signed transaction is saved (`PI_ETHEREUM_TOP_UP_JOURNAL`, default `wallets/pi-top-up-ethereum.json`) before it is sent: after
+any failure run the same command again, and it sends and reports the same deposit. Do not run it for one wallet on two machines. `ETHEREUM_RPC_URL` names another node.
+
+For the Base command, the signed payment is saved (`PI_TOP_UP_JOURNAL`, default `wallets/pi-top-up.json`) before it is sent. After a lost answer,
 run the same command again: it sends the same payment, which Base accepts once. A new payment starts only after the
 old one expired and a final Base block (`BASE_RPC_URL`) shows it was never taken, which can take half an hour. The
 saved payment is sent only with the same key, wallet and amount.
 
-The model must support function tools. PI's catalog does not say which models do, so check it in the smoke run
-below before switching real traffic.
+The model must support function tools. PI's catalog does not say which models do, so check it before
+switching real traffic (the ones below were checked).
 
 ## What a call sends
 
@@ -176,20 +192,29 @@ failed), the call is fenced with a `received-unaccounted` diagnostic that keeps 
 The tests run against in-process PI and Venice stubs with synthetic data; they make no network request and need no key.
 
 ```sh
-NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/bok-fallback.test.mjs
+NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/private-inference-ethereum.test.mjs plugins/test/bok-fallback.test.mjs
 NODE_BACKEND=js npm run test:plugins
 ```
 
-## Smoke run (not yet done; needs separate approval)
+## What was run live (8 December 2026)
 
-1. Create a dedicated PI key with a small spending limit (for example $2) on a dedicated account with a small balance.
-2. Read `GET /v1/models`; pick a ZDR model and check that it answers with `tool_calls` to one direct request with one
-   function tool and `max_tokens` 64.
-3. Run the Rolling hosted service against a disposable development network (`development: true`, local chain 31337)
-   with `BOK_PROVIDER=private-inference`, and post one `@bok` request whose answer needs one tool call.
-4. Check: two PI requests in `GET /v1/requests`, each `zdr`, `charged`, with the journal's ids and idempotency keys;
-   the on-chain charge equals the sum of `charged_micros`; no Venice request in the logs.
-5. Stop and remove the key.
+- Bok's agent, metering and journal against PI's staging with real models: `google/gemini-3.8-flash`,
+  `moonshotai/kimi-k2.7-code` and `openai/gpt-6-luna-pro` each answered, called a function tool, and were charged what the
+  journal recorded.
+- The Rolling app, board, escrow and hosted service on a disposable local network (chain 31337, proofs disabled): two
+  `@bok` messages with the app's default $0.25 limit, answered by `moonshotai/kimi-k2.7-code`; the escrow charged exactly PI's
+  charge and returned the rest.
+- `top-up-ethereum 1` on Ethereum mainnet against PI's production.
+
+Not run live: the Venice fallback, the Base top-up, generated applications, and a network with real proofs.
+
+**Choose a model that fits the limit.** The bound covers the model's whole context, so with the default $0.25 limit a
+model with a million tokens of context may not fit: `gemini-3.8-flash` needs about $0.8, `gpt-6-sol` about $2.3.
+`kimi-k2.7-code` fits.
+
+**For `node plugins/main.mjs` from a plain checkout**, `proveTxWithPublicValidation` was missing from the installed PXE, and the
+reply could not be published with any provider until the repository's `validatedPxeProve` and `validatedKernelProve`
+transforms were applied to it.
 
 ## Charges above the reservation: open decision
 
@@ -211,7 +236,7 @@ traffic. This patch does neither automatically.
 - Users' AI credit, top-up and withdrawal in Rolling Chat are unchanged; this does not address partial or full
   withdrawal of a user balance.
 - Streaming, web search, image input and PI's attested private execution are not used.
-- Whether a given PI model calls tools reliably is checked only by the smoke run.
+- Whether a PI model other than those above calls tools reliably.
 - The idempotency key covers the escrow, the Bok request id, the call's input, model and output limit, not the call
   number. Two calls with identical input in one request would get `409 duplicate_request` for the second; looking that
   key up finds the first call's PI request, which the journal has already accounted, so it cannot be settled twice.
