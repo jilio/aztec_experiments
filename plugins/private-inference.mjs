@@ -123,6 +123,8 @@ export function privateInferenceKeyFile({file,now=Date.now,renewBeforeMs=25*6000
   current(){
    let keys;try{keys=JSON.parse(read(file))?.keys;}catch{return null;}
    if(!Array.isArray(keys))return null;
+   // Keys given back before a restart, until pi-vault drops them from the file.
+   try{for(const line of read(file+'.retired').split('\n')){try{const id=JSON.parse(line)?.id;if(typeof id==='string')retired.add(id);}catch{}}}catch{}
    const k=keys.find(k=>typeof k?.id==='string'&&/^[A-Za-z0-9-]{1,64}$/.test(k.id)&&!retired.has(k.id)&&typeof k.apiKey==='string'&&apiKeyPattern.test(k.apiKey)&&
     Number.isSafeInteger(k.expiresAt)&&k.expiresAt*1000-now()>renewBeforeMs);
    return k?{id:k.id,apiKey:k.apiKey}:null;
@@ -136,10 +138,10 @@ const keySpent=new Set(['unauthorized','key_expired','key_disabled','key_limit_r
 
 /** The PI transport over a file of session keys: the same calls as privateInferenceClient, each on
  * the current key. A key PI refuses before holding anything (no request id, a key-spent code) is given
- * back and the call goes out once more on the next key: nothing was charged for it, and the next key
+ * back and the call goes out again on the next key (at most maxKeys in all): nothing was charged for it, and the next key
  * is another PI account, so the Idempotency-Key cannot collide. A refusal of any other kind, and any
  * call PI held, is returned as it is. The statement (/v1/requests) is not open to session keys, so a
- * call left uncertain stays held until the operator reconciles it from the session's page. */
+ * call left uncertain stays held until the operator reconciles it from `pi-vault statement <session>`. */
 export function rotatingPrivateInferenceClient({keys,fetchImpl=fetch,origin=PI_ORIGIN,timeoutMs=600000,minAvailableMicros=1,maxKeys=8}={}){
  const clients=new Map();
  const take=()=>{
@@ -157,7 +159,8 @@ export function rotatingPrivateInferenceClient({keys,fetchImpl=fetch,origin=PI_O
     let s;
     try{s=await t.client.session();}
     catch(error){const d=getPrivateInferenceDiagnostic(error);if(d?.category==='http-rejection'&&keySpent.has(d.code)){keys.retire(t.id);continue;}throw error;}
-    if(s?.status==='open'&&integer(s.available)&&s.available>=minAvailableMicros)return s;
+    // What the session has not been charged: a call in flight holds part of it only for a while.
+    if(s?.status==='open'&&integer(s.funded)&&integer(s.charged)&&s.funded-s.charged>=minAvailableMicros)return s;
     keys.retire(t.id);
    }
    throw none();

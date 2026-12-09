@@ -92,3 +92,18 @@ test('Bok takes PI_API_KEYS_FILE in place of PI_API_KEY, never both',()=>{
  assert.throws(()=>selectBokProvider({...env,PI_API_KEYS_FILE:'/k.json',PI_API_KEY:A}),/PI_API_KEY or PI_API_KEYS_FILE/);
  assert.throws(()=>selectBokProvider(env),/PI_API_KEY/);
 });
+
+test('a key given back stays given back after a restart, before pi-vault rewrites the file',()=>{
+ const fs=files([entry('a',A),entry('b',B)]);
+ keyFile(fs).retire('a');
+ assert.equal(keyFile(fs).current().id,'b');
+});
+
+test('a key is judged by what its session has not been charged, not by what calls in flight hold',async()=>{
+ const fs=files([entry('a',A),entry('b',B)]);
+ const busy={session_id:'s',status:'open',funded:5_000_000,held:4_900_000,charged:0,available:100_000,expires_at:0};
+ const pi=stubPi({sessions:{[A]:busy,[B]:open(3_000_000)}});
+ const client=rotatingPrivateInferenceClient({keys:keyFile(fs),fetchImpl:pi.fetchImpl,minAvailableMicros:500_000});
+ assert.equal((await client.session()).held,4_900_000);
+ assert.equal(fs.store['/k.json.retired'],'');
+});

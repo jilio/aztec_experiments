@@ -62,24 +62,28 @@ switched call goes to Venice under Venice's own data policy.
 
 In place of a prepaid PI account, the operator can pay PI from its own private sessions: vaults on Aztec funded from
 the operator's Aztec account, each with an API key for its whole deposit. PI then sees a session's key, not the
-operator's account. A session lasts at most four hours and holds $1 to $20, so the keys run out and are replaced:
+operator's account. A session lasts a few hours (four by default) and holds $1 to $20, so the keys run out and are
+replaced:
 
 ```sh
 PI_API_KEYS_FILE=/var/lib/bok/pi-keys.json   # in place of PI_API_KEY; never both
-# PI_KEYS_MIN_USD=0.5                        # a key with less left is given back
+# PI_KEYS_MIN_USD=0.5                        # a key with less left is given back; set it to at least the
+                                             # largest reservation users choose for Bok, or a call is refused
+                                             # on a key with too little left while the next key has enough
 ```
 
 The file is written by `pi-vault`, PI's command line for servers (`vault-web/src/cli.ts` in PI's repository), run
 from cron: each `pi-vault keep` moves refunds home, closes sessions whose keys were given back or are near their end,
-opens new ones up to `PI_VAULT_STASH` and writes the working keys to the file. Bok reads the file on every call and
+takes back a deposit PI never settled, opens new ones up to `PI_VAULT_STASH` and writes the working keys to the file. Bok reads the file on every call and
 uses the first key that is not given back and has more than 25 minutes left. When PI refuses a key before holding
 anything (its limit is reached, its session ended, its vault is spent, or it is unknown), Bok appends the session's id
-to `<file>.retired`, which tells `pi-vault` to close that session and refund the rest, and sends the call once more
-with the next key. Nothing was charged for the refused call, and the next key is another PI account, so the
+to `<file>.retired`, which tells `pi-vault` to close that session and refund the rest (and keeps Bok from using it
+again after a restart), and sends the call again with the next key, trying at most eight. Nothing was charged for the refused call, and the next key is another PI account, so the
 Idempotency-Key cannot collide. Any other refusal, and any call PI held, is handled as with a single key.
 
-A session's key cannot read PI's statement (`/v1/requests`): a call whose charge is uncertain stays held until the
-operator reconciles it from the session's own record (`pi-vault list`).
+A session's key cannot read PI's statement (`/v1/requests`): a call whose charge is uncertain stays held in Bok until
+the operator reconciles it. `pi-vault statement <session id>` prints PI's row for each request of that session, with
+its Idempotency-Key and charge; Bok has no automatic path to it yet.
 
 ## Topping up the operator's PI balance
 
