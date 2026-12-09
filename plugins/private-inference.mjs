@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {appendFileSync,readFileSync} from 'node:fs';
 import {sha256,toUtf8Bytes} from 'ethers';
 import {measureBokStage} from './bok-timing.mjs';
 import {price,ceilDiv} from './metering.mjs';
@@ -29,7 +30,9 @@ const categories=new Set(['http-rejection','transport-unknown','response-json-in
 // Error codes PI's /v1/chat/completions returns (src/api/chat.ts); a supplier's own 429 arrives as upstream_error.
 const codes=new Set(['unauthorized','key_expired','key_disabled','key_limit_reached','invalid_request','invalid_privacy','unbounded_cost',
  'unsupported_parameter','unsupported_tool','model_not_available','no_session','session_closing','insufficient_funds','duplicate_request',
- 'provider_unavailable','provider_unconfigured','upstream_invalid','upstream_unreachable','upstream_error','maintenance','internal_error','not_found']);
+ 'provider_unavailable','provider_unconfigured','upstream_invalid','upstream_unreachable','upstream_error','maintenance','internal_error','not_found',
+ // A private session's key: its session is over or its vault is spent; and none left in the keys file.
+ 'session_ended','vault_exhausted','no_working_key']);
 const stages=new Set(['headers','response','usage','charge','bound']);
 function diagnosticError(category,{httpStatus=null,code=null,requestId=null,idempotencyKey=null,billingStage=null}={}){
  const record=Object.freeze({provider:PI_PROVIDER,category:categories.has(category)?category:'transport-unknown',
@@ -65,7 +68,7 @@ export function privateInferenceReceivedDiagnostic(result){
 
 /** PI transport. The key stays in this closure: it is never returned, logged or put in an error. */
 export function privateInferenceClient({apiKey,fetchImpl=fetch,origin=PI_ORIGIN,timeoutMs=600000}={}){
- if(typeof apiKey!=='string'||!/^pi_[A-Za-z0-9_-]{16,256}$/.test(apiKey))throw Error('Configure PI_API_KEY locally');
+ if(typeof apiKey!=='string'||!apiKeyPattern.test(apiKey))throw Error('Configure PI_API_KEY locally');
  if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000)throw Error('Invalid Private Inference timeout');
  const send=async(resource,{method='GET',body,headers={}}={})=>fetchImpl(origin+resource,{method,redirect:'error',signal:AbortSignal.timeout(timeoutMs),
   headers:{authorization:'Bearer '+apiKey,...(body===undefined?{}:{'content-type':'application/json'}),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -102,6 +105,73 @@ export function privateInferenceClient({apiKey,fetchImpl=fetch,origin=PI_ORIGIN,
    catch{throw diagnosticError('transport-unknown',{idempotencyKey});}
    const headers={requestId:response.headers.get('x-pi-request-id'),model:response.headers.get('x-pi-model'),privacy:response.headers.get('x-pi-privacy'),tariff:response.headers.get('x-pi-tariff')};
    return {status:response.status,headers,body:await read(response,8388608)};
+  },
+ };
+}
+
+const apiKeyPattern=/^pi_[A-Za-z0-9_-]{16,256}$/;
+
+/** Keys of the operator's own private sessions on Aztec, which `pi-vault keep` (Private Inference's
+ * vault-web) writes and keeps stocked: the first key not given back and not near its session's end.
+ * A key given back is appended to <file>.retired by its session id; pi-vault then closes that session
+ * and moves what is left of its deposit back to the operator. The file is read on every call, so a
+ * key pi-vault adds is used without a restart. */
+export function privateInferenceKeyFile({file,now=Date.now,renewBeforeMs=25*60000,read=p=>readFileSync(p,'utf8'),append=(p,t)=>appendFileSync(p,t,{mode:0o600})}){
+ if(typeof file!=='string'||!file)throw Error('Configure PI_API_KEYS_FILE');
+ const retired=new Set();
+ return {
+  current(){
+   let keys;try{keys=JSON.parse(read(file))?.keys;}catch{return null;}
+   if(!Array.isArray(keys))return null;
+   const k=keys.find(k=>typeof k?.id==='string'&&/^[A-Za-z0-9-]{1,64}$/.test(k.id)&&!retired.has(k.id)&&typeof k.apiKey==='string'&&apiKeyPattern.test(k.apiKey)&&
+    Number.isSafeInteger(k.expiresAt)&&k.expiresAt*1000-now()>renewBeforeMs);
+   return k?{id:k.id,apiKey:k.apiKey}:null;
+  },
+  retire(id){if(retired.has(id))return;retired.add(id);append(file+'.retired',JSON.stringify({id})+'\n');},
+ };
+}
+
+// PI refused the key itself, before holding anything: its session is over, spent or closing.
+const keySpent=new Set(['unauthorized','key_expired','key_disabled','key_limit_reached','no_session','session_closing','session_ended','vault_exhausted','insufficient_funds']);
+
+/** The PI transport over a file of session keys: the same calls as privateInferenceClient, each on
+ * the current key. A key PI refuses before holding anything (no request id, a key-spent code) is given
+ * back and the call goes out once more on the next key: nothing was charged for it, and the next key
+ * is another PI account, so the Idempotency-Key cannot collide. A refusal of any other kind, and any
+ * call PI held, is returned as it is. The statement (/v1/requests) is not open to session keys, so a
+ * call left uncertain stays held until the operator reconciles it from the session's page. */
+export function rotatingPrivateInferenceClient({keys,fetchImpl=fetch,origin=PI_ORIGIN,timeoutMs=600000,minAvailableMicros=1,maxKeys=8}={}){
+ const clients=new Map();
+ const take=()=>{
+  const k=keys.current();if(!k)return null;
+  if(!clients.has(k.id))clients.set(k.id,privateInferenceClient({apiKey:k.apiKey,fetchImpl,origin,timeoutMs}));
+  return {id:k.id,client:clients.get(k.id)};
+ };
+ const none=()=>diagnosticError('http-rejection',{httpStatus:402,code:'no_working_key'});
+ const current=()=>{const t=take();if(!t)throw none();return t.client;};
+ return {
+  models:()=>current().models(),
+  async session(){
+   for(let tries=0;tries<maxKeys;tries++){
+    const t=take();if(!t)break;
+    let s;
+    try{s=await t.client.session();}
+    catch(error){const d=getPrivateInferenceDiagnostic(error);if(d?.category==='http-rejection'&&keySpent.has(d.code)){keys.retire(t.id);continue;}throw error;}
+    if(s?.status==='open'&&integer(s.available)&&s.available>=minAvailableMicros)return s;
+    keys.retire(t.id);
+   }
+   throw none();
+  },
+  request:id=>current().request(id),
+  findRequestByIdempotencyKey:key=>current().findRequestByIdempotencyKey(key),
+  async complete(body,options){
+   for(let tries=0;tries<maxKeys;tries++){
+    const t=take();if(!t)break;
+    const reply=await t.client.complete(body,options);
+    if(reply.status>=400&&reply.status<500&&reply.headers.requestId===null&&keySpent.has(reply.body?.error?.code)){keys.retire(t.id);continue;}
+    return reply;
+   }
+   return {status:402,headers:{requestId:null,model:null,privacy:null,tariff:null},body:{error:{code:'no_working_key'}}};
   },
  };
 }

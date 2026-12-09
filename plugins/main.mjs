@@ -24,7 +24,7 @@ import {startEscrowService,runPrivateBokRequest,reconcileHostedBilling,isHostedT
 import {bokReceiptClaims} from './private-bok-metering.mjs';
 import {meteredModel} from './metering.mjs';
 import {veniceMeteredProvider} from './venice-metered.mjs';
-import {privateInferenceClient,privateInferenceMeteredProvider,getPrivateInferenceDiagnostic} from './private-inference.mjs';
+import {privateInferenceClient,privateInferenceMeteredProvider,getPrivateInferenceDiagnostic,privateInferenceKeyFile,rotatingPrivateInferenceClient} from './private-inference.mjs';
 import {bokFallback,veniceInputFor} from './bok-fallback.mjs';
 import {createAgent} from './agent.mjs';
 import {rollingConversation} from './conversation.mjs';
@@ -66,14 +66,21 @@ export async function initializeHostedNativeProver(options){
  * BOK_PROVIDER=private-inference selects Private Inference, paid from the
  * operator's own PI balance; a broken PI configuration refuses to start rather
  * than send anything to Venice. BOK_FALLBACK=venice lets Venice take the calls PI
- * cannot (bok-fallback.mjs). The returned object never carries the key. */
+ * cannot (bok-fallback.mjs). PI_API_KEYS_FILE in place of PI_API_KEY pays from
+ * the operator's own private sessions on Aztec, whose keys pi-vault keeps in that
+ * file (private-inference.mjs, privateInferenceKeyFile). The returned object never
+ * carries a key. */
 export function selectBokProvider(env=process.env,{fetchImpl}={}){
  const kind=env.BOK_PROVIDER??'venice',fallback=env.BOK_FALLBACK||undefined;
  if(fallback!==undefined&&(fallback!=='venice'||kind!=='private-inference'))throw Error('BOK_FALLBACK supports only venice, with BOK_PROVIDER=private-inference');
  if(kind==='venice')return {kind,create:()=>veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL||undefined,autoTopUp:false})};
  if(kind!=='private-inference')throw Error('Unsupported BOK_PROVIDER');
  const modelId=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
- assert(typeof env.PI_API_KEY==='string'&&/^pi_[A-Za-z0-9_-]{16,256}$/.test(env.PI_API_KEY),'Configure PI_API_KEY locally');
+ const keysFile=env.PI_API_KEYS_FILE||undefined;
+ assert(!(keysFile&&env.PI_API_KEY),'Configure PI_API_KEY or PI_API_KEYS_FILE, not both');
+ if(!keysFile)assert(typeof env.PI_API_KEY==='string'&&/^pi_[A-Za-z0-9_-]{16,256}$/.test(env.PI_API_KEY),'Configure PI_API_KEY locally');
+ const minUsd=Number(env.PI_KEYS_MIN_USD??0.5);
+ assert(Number.isFinite(minUsd)&&minUsd>0,'PI_KEYS_MIN_USD must be a positive number');
  assert(typeof env.PI_MODEL==='string'&&modelId.test(env.PI_MODEL)&&env.PI_MODEL!=='auto','Configure an explicit PI_MODEL (not auto, no :online)');
  assert(typeof env.PI_SUMMARY_MODEL==='string'&&modelId.test(env.PI_SUMMARY_MODEL)&&env.PI_SUMMARY_MODEL!=='auto'&&env.PI_SUMMARY_MODEL!==env.PI_MODEL,'Configure a cheaper PI_SUMMARY_MODEL');
  assert((env.PI_PRIVACY??'zdr')==='zdr','Only PI_PRIVACY=zdr is supported');
@@ -84,7 +91,10 @@ export function selectBokProvider(env=process.env,{fetchImpl}={}){
  const apiKey=env.PI_API_KEY,model=env.PI_MODEL,summaryModel=env.PI_SUMMARY_MODEL;
  return {kind,modelId:model,summaryModelId:summaryModel,...(fallback?{fallback}:{}),
   create:()=>{
-   const provider=privateInferenceMeteredProvider({client:privateInferenceClient({apiKey,...(fetchImpl?{fetchImpl}:{})}),model});
+   const client=keysFile
+    ?rotatingPrivateInferenceClient({keys:privateInferenceKeyFile({file:keysFile}),minAvailableMicros:Math.round(minUsd*1e6),...(fetchImpl?{fetchImpl}:{})})
+    :privateInferenceClient({apiKey,...(fetchImpl?{fetchImpl}:{})});
+   const provider=privateInferenceMeteredProvider({client,model});
    const assertReady=()=>provider.assertReady({summaryModel});
    if(!fallback)return {...provider,assertReady};
    const secondary=veniceMeteredProvider({client:veniceClient({privateKey:env.VENICE_WALLET_PRIVATE_KEY}),model:env.VENICE_MODEL,autoTopUp:false});

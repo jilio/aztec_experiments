@@ -58,6 +58,29 @@ With the fallback on, the service also starts while PI is unreachable; a wrong k
 timeout is not covered: a call PI accepted and never answered stops after the client's ten minutes. The prompt of a
 switched call goes to Venice under Venice's own data policy.
 
+## Paying from private sessions on Aztec (opt-in)
+
+In place of a prepaid PI account, the operator can pay PI from its own private sessions: vaults on Aztec funded from
+the operator's Aztec account, each with an API key for its whole deposit. PI then sees a session's key, not the
+operator's account. A session lasts at most four hours and holds $1 to $20, so the keys run out and are replaced:
+
+```sh
+PI_API_KEYS_FILE=/var/lib/bok/pi-keys.json   # in place of PI_API_KEY; never both
+# PI_KEYS_MIN_USD=0.5                        # a key with less left is given back
+```
+
+The file is written by `pi-vault`, PI's command line for servers (`vault-web/src/cli.ts` in PI's repository), run
+from cron: each `pi-vault keep` moves refunds home, closes sessions whose keys were given back or are near their end,
+opens new ones up to `PI_VAULT_STASH` and writes the working keys to the file. Bok reads the file on every call and
+uses the first key that is not given back and has more than 25 minutes left. When PI refuses a key before holding
+anything (its limit is reached, its session ended, its vault is spent, or it is unknown), Bok appends the session's id
+to `<file>.retired`, which tells `pi-vault` to close that session and refund the rest, and sends the call once more
+with the next key. Nothing was charged for the refused call, and the next key is another PI account, so the
+Idempotency-Key cannot collide. Any other refusal, and any call PI held, is handled as with a single key.
+
+A session's key cannot read PI's statement (`/v1/requests`): a call whose charge is uncertain stays held until the
+operator reconciles it from the session's own record (`pi-vault list`).
+
 ## Topping up the operator's PI balance
 
 `plugins/private-inference-cli.mjs` does for PI what `venice-cli.mjs` does for Venice, so steps 1 to 3 of the treasury
@@ -192,7 +215,7 @@ failed), the call is fenced with a `received-unaccounted` diagnostic that keeps 
 The tests run against in-process PI and Venice stubs with synthetic data; they make no network request and need no key.
 
 ```sh
-NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/private-inference-ethereum.test.mjs plugins/test/bok-fallback.test.mjs
+NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-keys.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/private-inference-ethereum.test.mjs plugins/test/bok-fallback.test.mjs
 NODE_BACKEND=js npm run test:plugins
 ```
 
@@ -205,6 +228,12 @@ NODE_BACKEND=js npm run test:plugins
   `@bok` messages with the app's default $0.25 limit, answered by `moonshotai/kimi-k2.7-code`; the escrow charged exactly PI's
   charge and returned the rest.
 - `top-up-ethereum 1` on Ethereum mainnet against PI's production.
+
+On 9 December 2026, PI's production with a private session on Aztec mainnet: `pi-vault keep` opened a $1 session
+with its key (about three minutes), Bok's agent, metering and journal answered a plain message and a function-tool call
+on `moonshotai/kimi-k2.7-code` with the key from the file (the journal's charge was the session's charge, to the
+micro-dollar), gave back a dead key placed first in the file, and later passes of `keep` closed the session, moved the
+$0.997251 left back to the operator's account and opened the next session.
 
 Not run live: the Venice fallback, the Base top-up, generated applications, and a network with real proofs.
 
