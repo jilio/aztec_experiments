@@ -62,8 +62,8 @@ switched call goes to Venice under Venice's own data policy.
 
 In place of a prepaid PI account, the operator can pay PI from its own private sessions: vaults on Aztec funded from
 the operator's Aztec account, each with an API key for its whole deposit. PI then sees a session's key, not the
-operator's account. A session lasts a few hours (four by default) and holds $1 to $20, so the keys run out and are
-replaced:
+operator's account. A session lasts as long as `PI_VAULT_HOURS` sets (four hours by default) and holds what
+`PI_VAULT_DEPOSIT_USD` puts in, so the keys run out and are replaced:
 
 ```sh
 PI_API_KEYS_FILE=/var/lib/bok/pi-keys.json   # in place of PI_API_KEY; never both
