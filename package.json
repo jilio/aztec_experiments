@@ -11,6 +11,7 @@
     "@aztec-labs/standard-contracts": "6.0.0",
     "@aztec-labs/stdlib": "6.0.0",
     "@aztec-labs/wallet-sdk": "6.0.0",
+    "@galactica-net/inference-money-core": "1.0.0",
     "ethers": "6.17.0",
     "fake-indexeddb": "6.2.5",
     "viem": "2.57.1",

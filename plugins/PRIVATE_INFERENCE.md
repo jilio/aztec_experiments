@@ -85,6 +85,35 @@ A session's key cannot read PI's statement (`/v1/requests`): a call whose charge
 the operator reconciles it. `pi-vault statement <session id>` prints PI's row for each request of that session, with
 its Idempotency-Key and charge; Bok has no automatic path to it yet.
 
+### Funding the operator's Aztec account from Ethereum
+
+Earnings are USDC on Ethereum after `redeem-earnings`. `bridge-aztec` sends them to the operator's own Aztec account as
+Inference Money, in one private deposit into [Inference Money](https://github.com/Galactica-corp/inference-money)'s
+bridge; `pi-vault keep` then claims it there:
+
+```sh
+PI_VAULT_OPERATOR=0x...                         # the operator's Aztec address: `pi-vault address`
+PI_VAULT_BRIDGES=/var/lib/bok/pi-vault.bridges.jsonl   # the file pi-vault claims from (its PI_VAULT_BRIDGES)
+node --env-file=plugins/.env plugins/private-inference-cli.mjs bridge-aztec 50
+```
+
+- The deposit is private: the Ethereum transaction names neither the operator's Aztec account nor PI. It shows the
+  wallet, the amount and the time. Amounts are 1, 5, 10, 50, 100, 500, 1000 or 5000 USD.
+- The command draws the claim's secret, signs and sends the deposit (Permit2 is allowed once per wallet, as for
+  `top-up-ethereum`), and once Ethereum mines it appends the claim ticket, one JSON line, to `PI_VAULT_BRIDGES`. That
+  file is the only copy of each deposit's secret: keep it (mode 0600) and never edit it; `pi-vault` never removes a line.
+- A private claim can only come from its recipient, so `pi-vault keep` makes it from the operator's account, a few
+  minutes after the deposit (when the bridge's message reaches Aztec), and marks it done once it is final. On mainnet
+  the claim's network fee comes from the account's own fee juice.
+- **The first claim ties the operator's Aztec account to this Ethereum wallet for good**: every later deposit must
+  come from the same wallet (`PI_WALLET_PRIVATE_KEY`). One from another wallet is not claimed; only its sender can take
+  it back from the bridge.
+- The journal (`PI_BRIDGE_JOURNAL`, default `wallets/pi-bridge-aztec.json`) holds the draft and the signed transaction
+  until the ticket is handed over: after any failure run the same command again, and it sends and reports the same
+  deposit. `PI_BRIDGE_NETWORK=testnet` uses the Sepolia bridge; `PI_MAX_GAS_ETH` and `ETHEREUM_RPC_URL` work as above.
+- `pi-vault` opens sessions in the token PI's vaults take (`VAULT_TOKEN`, cUSDC today). Sessions are paid in
+  Inference Money only once PI's vaults can hold it; until then the claimed tokens wait in the operator's account.
+
 ## Topping up the operator's PI balance
 
 `plugins/private-inference-cli.mjs` does for PI what `venice-cli.mjs` does for Venice, so steps 1 to 3 of the treasury
@@ -219,7 +248,7 @@ failed), the call is fenced with a `received-unaccounted` diagnostic that keeps 
 The tests run against in-process PI and Venice stubs with synthetic data; they make no network request and need no key.
 
 ```sh
-NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-keys.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/private-inference-ethereum.test.mjs plugins/test/bok-fallback.test.mjs
+NODE_BACKEND=js node --test plugins/test/private-inference.test.mjs plugins/test/private-inference-keys.test.mjs plugins/test/private-inference-cli.test.mjs plugins/test/private-inference-ethereum.test.mjs plugins/test/private-inference-bridge.test.mjs plugins/test/bok-fallback.test.mjs
 NODE_BACKEND=js npm run test:plugins
 ```
 
